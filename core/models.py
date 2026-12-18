@@ -1,0 +1,82 @@
+"""Plain data passed between the plugin's modules.
+
+Nothing under ``core`` imports AstrBot, so everything here can be tested and
+replayed against real chat logs without a running bot.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+# A message is a list of parts, each a small JSON-serialisable dict:
+#   {"t": "text", "text": "..."}
+#   {"t": "at", "uid": "123", "name": "..."}          uid "all" = everyone
+#   {"t": "face", "name": "汪汪"}
+#   {"t": "image", "key": "<sha1>", "sticker": bool, "hint": "[贴贴]"}
+#   {"t": "voice", "text": "..."}   {"t": "video"}   {"t": "file", "name": ""}
+#   {"t": "card", "text": "..."}    {"t": "forward", "text": "..."}
+#   {"t": "other", "text": "[骰子]"}
+Part = dict[str, Any]
+
+
+@dataclass(slots=True)
+class Message:
+    """One chat message, as it is stored and shown to the models."""
+
+    chat: str
+    uid: str
+    name: str
+    ts: float
+    parts: list[Part] = field(default_factory=list)
+    mid: str = ""
+    reply_to: str = ""
+    is_self: bool = False
+    # When it was withdrawn, and by whom when not by its sender.
+    recalled: float = 0
+    recalled_by: str = ""
+    # Kept for the page only: the sender is on the ignore list.
+    hidden: bool = False
+    # For the bot's own messages: what it looked up, or who sent it.
+    note: str = ""
+    # Running number within the chat, shown to the models as "#no".
+    no: int = 0
+    id: int = 0
+
+    def images(self) -> list[Part]:
+        """The image parts of the message, in order."""
+        return [part for part in self.parts if part.get("t") == "image"]
+
+    def text(self) -> str:
+        """The typed text only, without markers for other content."""
+        return "".join(
+            str(part.get("text") or "")
+            for part in self.parts
+            if part.get("t") == "text"
+        ).strip()
+
+
+@dataclass(slots=True)
+class Decision:
+    """Whether to speak now, to whom, and about what."""
+
+    reply: bool
+    to: list[int] = field(default_factory=list)
+    point: str = ""
+    reason: str = ""
+    # "called" when someone addressed the bot, "gate" when a model decided,
+    # "skip" when the messages were too trivial to ask.
+    source: str = "gate"
+    error: str = ""
+    # ID in the decision log, and what to show there.
+    log: int = 0
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class Reply:
+    """The model's answer after its markers were taken apart."""
+
+    text: str = ""
+    sticker: str = ""
+    silent: bool = False

@@ -1,0 +1,1481 @@
+"""读空气: decide when a QQ bot speaks, and what it sees when it does.
+
+Every message of a chat is stored, pictures as a one-line description. When
+the chat pauses, a small model looks at the last few dozen messages and
+decides whether to join in, at which message and with what in mind. Being
+called always gets an answer. The reply itself is written by AstrBot's main
+agent with the session's own model, persona and tools; this plugin only
+replaces the conversation history with a plain chat log and says who is being
+answered.
+
+The parts that need no running bot live in ``core``; this file connects them
+to AstrBot's hooks.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import re
+import sys
+import time
+from contextvars import ContextVar
+from pathlib import Path
+from typing import Any
+
+from astrbot.api import AstrBotConfig, logger
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.message_components import At, Plain, Reply
+from astrbot.api.provider import LLMResponse, ProviderRequest
+from astrbot.api.star import Context, Star, StarTools, register
+from astrbot.core.agent.message import TextPart
+from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
+from astrbot.core.star.filter.command import CommandFilter
+from astrbot.core.star.filter.command_group import CommandGroupFilter
+from astrbot.core.utils.io import download_image_by_url
+
+from . import qq
+from .core import memory, prompts
+from .core.context import (
+    WINDOW_STEP,
+    View,
+    diary_text,
+    gate_prompt,
+    load_view,
+    make_view,
+    reply_prompt,
+)
+from .core.faces import FACE_NAMES
+from .core.gate import is_trivial, just_spoke, parse_gate
+from .core.lookup import look_up
+from .core.loop import ChatLoop, Held, Run, Timing
+from .core.models import Decision, Message
+from .core.models import Reply as ParsedReply
+from .core.people import clean_name, find_members, name_index
+from .core.records import lookups, note_text
+from .core.render import day_key, use_zone
+from .core.reply import (
+    SPLIT,
+    Features,
+    drop_parts,
+    limit_faces,
+    parse_reply,
+    split_quotes,
+)
+from .core.segments import forward_bodies, parse_segments, voice_transcript
+from .core.settings import Settings
+from .core.store import Store
+from .core.vision import Captioner, vision_prompt
+from .panel import Panel
+
+PLUGIN_NAME = "astrbot_plugin_read_the_room"
+MESSAGE_KEY = "read_the_room_message"
+RUN_KEY = "read_the_room_run"
+CURRENT_RUN: ContextVar[Run | None] = ContextVar("read_the_room_run", default=None)
+
+# Messages shown to the model that decides whether to speak.
+GATE_MESSAGES = 40
+GATE_TIMEOUT = 45
+VISION_TIMEOUT = 60
+MEMORY_TIMEOUT = 180
+# How long a decision or a reply waits for picture descriptions.
+IMAGE_WAIT = 8
+DOWNLOAD_TIMEOUT = 20
+# The reply quotes its target once this many messages came in between.
+QUOTE_AFTER = 3
+HISTORY_COUNT = 100
+KEEP_DETAILS = 200
+KEEP_DECISIONS = 5000
+MAX_IMAGE_BYTES = 500 * 1024 * 1024
+MEMORY_OVERLAP = 20
+LEARN_RETRY_SECONDS = 600
+LEARN_ATTEMPTS = 3
+# Recalls of messages that are still being prepared, remembered this long.
+EARLY_RECALL_SECONDS = 300
+# Parts AstrBot adds to a request; the chat log already says all of it.
+REDUNDANT_PARTS = (
+    "<system_reminder>",
+    "<Quoted Message>",
+    "<image_caption>",
+    "[Image Attachment",
+    "[Image unavailable]",
+)
+# Error reports AstrBot would otherwise send into the group.
+ERROR_TEXTS = (
+    "Error occurred while processing agent request",
+    "Error occurred during AI execution",
+)
+# Where AstrBot keeps its translated error, and the persona's own words for one.
+ERROR_EXTRA = "_llm_error_message"
+PERSONA_ERROR_EXTRA = "persona_custom_error_message"
+# Set by AstrBot's /reset and /new.
+RESET_EXTRA = "_clean_group_context_session"
+STICKER_TOOLS = ("search_meme", "send_meme")
+# AstrBot's own ways to answer in groups: a bare "@bot", and joining in by chance.
+BUILTIN_STAR = "builtin_stars.astrbot.main"
+BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
+
+
+@register(
+    PLUGIN_NAME,
+    "happycola233",
+    "让机器人像群友一样聊天：看懂上下文和图片，自己判断什么时候开口，记得自己说过什么",
+    "1.0.0",
+)
+class ReadTheRoom(Star):
+    def __init__(self, context: Context, config: AstrBotConfig):
+        super().__init__(context)
+        self.config = config
+        use_zone(context.get_config().get("timezone") or "")
+        data = Path(StarTools.get_data_dir(PLUGIN_NAME))
+        self.store = Store(data / "chat.db")
+        self.captioner = Captioner(
+            self.store, data / "images", self._describe, on_error=logger.warning
+        )
+        self.recorder = qq.SendRecorder(self._record_sent)
+        self.loops: dict[str, ChatLoop] = {}
+        # Picture downloads by message ID.
+        self.fetching: dict[int, asyncio.Task] = {}
+        self.prepared: dict[str, asyncio.Task] = {}
+        self.learning: set[str] = set()
+        # Failed rounds of remembering in a row, and the time of the last one.
+        self.learn_failures: dict[str, tuple[int, float]] = {}
+        # Messages withdrawn before they were stored, by chat and message ID.
+        self.early_recalls: dict[tuple[str, str], tuple[float, str]] = {}
+        self.tasks: set[asyncio.Task] = set()
+        self.panel = Panel(self, context, PLUGIN_NAME)
+        for platform in context.platform_manager.platform_insts:
+            self._watch(platform)
+
+    async def terminate(self):
+        """Stop background work and put the QQ connection back as it was."""
+        self.recorder.detach()
+        for loop in self.loops.values():
+            await loop.close()
+        work = [*self.tasks, *self.fetching.values()]
+        for task in work:
+            task.cancel()
+        await asyncio.gather(*work, return_exceptions=True)
+        await self.captioner.close()
+        self.store.close()
+
+    @filter.on_platform_loaded()
+    async def watch_platforms(self):
+        """Record sends from the start, not only after the first message."""
+        for platform in self.context.platform_manager.platform_insts:
+            self._watch(platform)
+
+    def _watch(self, platform: Any) -> None:
+        meta = platform.meta()
+        if meta.name == "aiocqhttp" and hasattr(platform, "bot"):
+            self.recorder.attach(platform.bot, meta.id)
+
+    @property
+    def settings(self) -> Settings:
+        """The current settings; changes on the page apply at once."""
+        return Settings.read(self.config)
+
+    def settings_of(self, chat: str) -> Settings:
+        """The settings with the bot's name in a chat.
+
+        Unless the user chose names, it goes by what QQ shows there.
+        """
+        settings = self.settings
+        if not settings.names:
+            settings.names = json.loads(self.store.get_meta(f"self:{chat}", "[]"))
+        return settings
+
+    async def persona_of(self, chat: str) -> dict[str, Any] | None:
+        """The AstrBot persona that answers in a chat."""
+        _, persona, _ = await self.context.persona_manager.resolve_selected_persona(
+            umo=chat, platform_name="aiocqhttp"
+        )
+        return persona
+
+    async def texts_of(self, chat: str, settings: Settings) -> dict[str, str]:
+        """The editable texts for a chat.
+
+        Unless the user wrote something else, the deciding model learns what
+        the bot is like from its persona.
+        """
+        texts = dict(settings.texts)
+        if texts["brief"] == prompts.BUILTIN["brief"]:
+            persona = await self.persona_of(chat)
+            if persona and persona["prompt"].strip():
+                texts["brief"] = prompts.brief_from(persona["prompt"])
+        return texts
+
+    def _spawn(self, coro: Any) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
+
+    # ---- incoming messages ----
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=sys.maxsize)
+    async def take_over(self, event: AstrMessageEvent):
+        """Keep AstrBot from answering on its own.
+
+        Its built-in handlers would reply without the chat log, and the one for
+        a bare "@bot" swallows the next message. They run right after this one,
+        so they can still be taken off the list.
+
+        Args:
+            event: Any event.
+        """
+        if qq.raw_event(event) is None or not self.in_scope(self.chat_of(event)):
+            return
+        handlers = event.get_extra("activated_handlers") or []
+        handlers[:] = [
+            handler
+            for handler in handlers
+            if handler.handler_name not in BUILTIN_ANSWERS
+            or not handler.handler_module_path.endswith(BUILTIN_STAR)
+        ]
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=50)
+    async def remember(self, event: AstrMessageEvent):
+        """Store every message before anything is decided about it.
+
+        Runs after QQ 消息增强 (priority 100), so voice messages are text and
+        merged forwards are expanded. AstrBot's own answer to the message is
+        switched off here; ``decide`` switches it back on for the one event
+        that carries a reply.
+
+        Args:
+            event: Any event of the QQ platform.
+        """
+        raw = qq.raw_event(event)
+        if raw is None:
+            return
+        chat = self.chat_of(event)
+        if not self.in_scope(chat):
+            return
+        self.recorder.attach(event.bot, event.get_platform_id())
+        if raw["post_type"] != "message":
+            self._note_notice(chat, raw)
+            return
+        uid, self_id = str(event.get_sender_id()), str(event.get_self_id())
+        if uid == self_id:
+            return
+        is_command = any(
+            isinstance(item, (CommandFilter, CommandGroupFilter))
+            for handler in event.get_extra("activated_handlers") or []
+            for item in handler.event_filters
+        )
+        if not is_command:
+            event.should_call_llm(True)
+        await self._prepare(chat, event)
+        settings = self.settings_of(chat)
+        group = getattr(event.message_obj, "group", None)
+        self._name_chat(chat, getattr(group, "group_name", "") or "", event)
+        plains = [c.text for c in event.get_messages() if isinstance(c, Plain)]
+        parts, reply_to = parse_segments(
+            raw.get("message"),
+            names={
+                str(c.qq): c.name or ""
+                for c in event.get_messages()
+                if isinstance(c, At)
+            },
+            voice_text=voice_transcript(plains),
+            forward_texts=forward_bodies(plains),
+        )
+        qq.mark_self(parts, self_id)
+        if reply_to:
+            self._remember_quoted(chat, event, reply_to, settings)
+        message = Message(
+            chat=chat,
+            uid=uid,
+            name=event.get_sender_name() or uid,
+            ts=float(raw.get("time") or time.time()),
+            parts=parts,
+            mid=str(event.message_obj.message_id),
+            reply_to=reply_to,
+            hidden=uid in settings.ignore,
+        )
+        self.store.note_role(chat, uid, (raw.get("sender") or {}).get("role") or "")
+        if not self.store.add(message):
+            return
+        self._fetch_images(message)
+        early = self.early_recalls.pop((chat, message.mid), None)
+        if early is not None:
+            # Taken back while a voice or forward was still being read.
+            self.store.recall(chat, message.mid, by=early[1], ts=early[0])
+        if early is not None or message.hidden:
+            return
+        self._maybe_learn(chat)
+        self._check_mute(chat, message, settings)
+        if not is_command:
+            event.set_extra(MESSAGE_KEY, message)
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=-1000)
+    async def decide(self, event: AstrMessageEvent):
+        """Hold the event until it is clear whether it carries a reply.
+
+        Runs after every other plugin, so none of them has to wait.
+
+        Args:
+            event: An event whose message was stored by ``remember``.
+        """
+        message: Message | None = event.get_extra(MESSAGE_KEY)
+        if message is None or event.get_result():
+            return
+        called = self.is_called(message)
+        if event._has_send_oper and not called:
+            # Another plugin already reacted, for example to a link.
+            return
+        if self.muted_until(message.chat) > time.time():
+            return
+        stored = self.store.by_no(message.chat, message.no)
+        if stored is None or stored.recalled:
+            return
+        held = Held(
+            message,
+            called=called,
+            future=asyncio.get_running_loop().create_future(),
+            payload=event,
+            rank=int(event.is_admin()),
+        )
+        self.loop_of(message.chat).submit(held)
+        try:
+            run: Run | None = await held.future
+        except asyncio.CancelledError:
+            if not held.future.cancel() and (run := held.future.result()) is not None:
+                run.done.set()
+            raise
+        if run is None:
+            return
+        # The task running this handler is the event's whole pipeline, so its
+        # end is the end of the reply, whatever goes wrong in between.
+        task = asyncio.current_task()
+        if task is not None:
+            task.add_done_callback(lambda _: self._finish(run, event))
+            run.stop = task.cancel
+        if run.cancelled:
+            return
+        CURRENT_RUN.set(run)
+        event.set_extra(RUN_KEY, run)
+        self._silence_errors(event, run)
+        event.should_call_llm(False)
+        event.is_at_or_wake_command = True
+        event._has_send_oper = False
+        # A reply is checked as a whole before it goes out, and what the model
+        # was thinking is for the page, not for the group.
+        event.set_extra("enable_streaming", False)
+        event.set_extra("enable_reasoning", False)
+        # A ready request keeps AstrBot from downloading and describing the
+        # attachments again; fill_request completes it. Without a conversation
+        # AstrBot would leave out the persona and all tools.
+        event.set_extra(
+            "provider_request",
+            ProviderRequest(
+                prompt="（见聊天记录）", conversation=await self._conversation(event)
+            ),
+        )
+
+    async def _conversation(self, event: AstrMessageEvent) -> Any:
+        """The AstrBot conversation a reply belongs to."""
+        manager, origin = self.context.conversation_manager, event.unified_msg_origin
+        current = await manager.get_curr_conversation_id(origin)
+        if not current:
+            current = await manager.new_conversation(origin, event.get_platform_id())
+        return await manager.get_conversation(
+            origin, current, create_if_not_exists=True
+        )
+
+    def chat_of(self, event: AstrMessageEvent) -> str:
+        """Chat ID of an event."""
+        platform = event.get_platform_id()
+        group = event.get_group_id()
+        if group:
+            return qq.group_chat(platform, group)
+        return qq.private_chat(platform, event.get_session_id())
+
+    def in_scope(self, chat: str) -> bool:
+        """Whether the plugin runs a chat."""
+        settings = self.settings
+        _, kind, target = chat.split(":", 2)
+        if kind == "GroupMessage":
+            return not settings.groups or target in settings.groups
+        return settings.private and target not in settings.ignore
+
+    def is_called(self, message: Message) -> bool:
+        """Whether a message addresses the bot, so it must be answered."""
+        if ":FriendMessage:" in message.chat:
+            return True
+        if any(part.get("self") for part in message.parts):
+            return True
+        if message.reply_to:
+            quoted = self.store.by_mid(message.chat, message.reply_to)
+            if quoted is not None and quoted.is_self:
+                return True
+        said = message.text() + "".join(
+            str(part.get("text") or "")
+            for part in message.parts
+            if part["t"] == "voice"
+        )
+        return any(name in said for name in self.settings_of(message.chat).names)
+
+    def _name_chat(self, chat: str, name: str, event: AstrMessageEvent) -> None:
+        name = name or (event.get_sender_name() if event.is_private_chat() else "")
+        if name and self.store.get_meta(f"name:{chat}") != name:
+            self.store.set_meta(f"name:{chat}", name)
+
+    def _note_notice(self, chat: str, raw: dict[str, Any]) -> None:
+        kind = raw.get("notice_type")
+        if kind in ("group_recall", "friend_recall"):
+            self._note_recall(chat, raw)
+        elif raw.get("sub_type") == "poke":
+            uid, self_id = str(raw.get("user_id")), str(raw.get("self_id"))
+            if str(raw.get("target_id")) != self_id or uid == self_id:
+                return
+            known = self.store.members(chat, [uid])
+            self.store.add(
+                Message(
+                    chat=chat,
+                    uid=uid,
+                    name=known[0]["name"] if known else uid,
+                    ts=float(raw.get("time") or time.time()),
+                    parts=[{"t": "other", "text": "（戳了戳你）"}],
+                    hidden=uid in self.settings.ignore,
+                )
+            )
+
+    def _note_recall(self, chat: str, raw: dict[str, Any]) -> None:
+        """Mark a withdrawn message, and stop whatever was about to answer it."""
+        mid, now = str(raw.get("message_id") or ""), time.time()
+        author, operator = (
+            str(raw.get("user_id") or ""),
+            str(raw.get("operator_id") or ""),
+        )
+        by = operator if operator != author else ""
+        message = self.store.recall(chat, mid, by=by)
+        if message is not None:
+            if chat in self.loops:
+                self.loops[chat].withdraw(message.id)
+            return
+        self.early_recalls = {
+            key: value
+            for key, value in self.early_recalls.items()
+            if now - value[0] < EARLY_RECALL_SECONDS
+        }
+        self.early_recalls[chat, mid] = (now, by)
+
+    def _remember_quoted(
+        self, chat: str, event: AstrMessageEvent, mid: str, settings: Settings
+    ) -> None:
+        """Store a quoted message from before the plugin saw this chat."""
+        if self.store.by_mid(chat, mid):
+            return
+        quote = next((c for c in event.get_messages() if isinstance(c, Reply)), None)
+        uid = str(quote.sender_id or "") if quote is not None else ""
+        if quote is None or not quote.chain or uid in settings.ignore:
+            return
+        parts: list[dict[str, Any]] = []
+        for comp in quote.chain:
+            if isinstance(comp, Plain):
+                parts.append({"t": "text", "text": comp.text})
+            elif isinstance(comp, At):
+                parts.append({"t": "at", "uid": str(comp.qq), "name": comp.name or ""})
+            elif comp.type == "Image":
+                parts.append(
+                    {
+                        "t": "image",
+                        "key": "",
+                        "sticker": False,
+                        "hint": "",
+                        "url": comp.url or comp.file or "",
+                    }
+                )
+        if not parts:
+            return
+        message = Message(
+            chat=chat,
+            uid=uid,
+            name=quote.sender_nickname or uid,
+            ts=float(quote.time or time.time() - 1),
+            parts=parts,
+            mid=mid,
+            is_self=uid == str(event.get_self_id()),
+        )
+        if self.store.add(message):
+            self._fetch_images(message)
+
+    def _prepare(self, chat: str, event: AstrMessageEvent) -> asyncio.Task:
+        """Catch up with a chat, once after every start."""
+        if chat not in self.prepared:
+            self.prepared[chat] = self._spawn(self._catch_up(chat, event))
+        return self.prepared[chat]
+
+    async def _catch_up(self, chat: str, event: AstrMessageEvent) -> None:
+        await self._fetch_own_name(chat, event)
+        await self._fetch_history(chat, event)
+
+    async def _fetch_own_name(self, chat: str, event: AstrMessageEvent) -> None:
+        """Ask QQ what the bot is called in a chat."""
+        if event.is_private_chat():
+            question = event.bot.call_action("get_login_info")
+        else:
+            question = event.bot.call_action(
+                "get_group_member_info",
+                group_id=int(event.get_group_id()),
+                user_id=int(event.get_self_id()),
+            )
+        try:
+            info = await asyncio.wait_for(question, DOWNLOAD_TIMEOUT)
+        except Exception as error:
+            logger.warning(f"Could not ask for the bot's name in {chat}: {error}")
+            return
+        shown = [str((info or {}).get(key) or "") for key in ("card", "nickname")]
+        # A single character would turn up in messages that mean something else.
+        names = [name for raw in shown if raw and len(name := clean_name(raw)) > 1]
+        if names:
+            names = list(dict.fromkeys(names))
+            self.store.set_meta(f"self:{chat}", json.dumps(names, ensure_ascii=False))
+
+    async def _fetch_history(self, chat: str, event: AstrMessageEvent) -> None:
+        if event.is_private_chat():
+            return
+        self_id = str(event.get_self_id())
+        try:
+            data = await asyncio.wait_for(
+                event.bot.call_action(
+                    "get_group_msg_history",
+                    group_id=int(event.get_group_id()),
+                    count=HISTORY_COUNT,
+                ),
+                DOWNLOAD_TIMEOUT,
+            )
+        except Exception as error:
+            logger.warning(f"Could not fetch the history of {chat}: {error}")
+            return
+        items = data.get("messages") if isinstance(data, dict) else None
+        ignored, added = self.settings.ignore, 0
+        for item in items or []:
+            sender = item.get("sender") or {}
+            uid = str(item.get("user_id") or sender.get("user_id") or "")
+            mid = str(item.get("message_id") or "")
+            # The message being handled right now is stored with its details.
+            if not mid or mid == str(event.message_obj.message_id):
+                continue
+            parts, reply_to = parse_segments(item.get("message"))
+            qq.mark_self(parts, self_id)
+            message = Message(
+                chat=chat,
+                uid=uid,
+                name=sender.get("card") or sender.get("nickname") or uid,
+                ts=float(item.get("time") or 0),
+                parts=parts,
+                mid=mid,
+                reply_to=reply_to,
+                is_self=uid == self_id,
+                hidden=uid in ignored,
+            )
+            self.store.note_role(chat, uid, sender.get("role") or "")
+            if parts and not self.store.resembles(message) and self.store.add(message):
+                added += 1
+                self._fetch_images(message)
+        logger.info(f"Fetched {added} earlier messages of {chat}")
+
+    # ---- pictures ----
+
+    def _fetch_images(self, message: Message) -> None:
+        if not any(part.get("url") for part in message.images()):
+            return
+        task = asyncio.create_task(self._download(message))
+        self.fetching[message.id] = task
+        task.add_done_callback(lambda _: self.fetching.pop(message.id, None))
+
+    async def _download(self, message: Message) -> None:
+        for part in message.images():
+            url = part.pop("url", "")
+            part.pop("file", None)
+            if not url:
+                continue
+            path = ""
+            try:
+                path = await asyncio.wait_for(
+                    download_image_by_url(url), DOWNLOAD_TIMEOUT
+                )
+                data = await asyncio.to_thread(Path(path).read_bytes)
+                part["key"] = await self.captioner.add(
+                    data,
+                    sticker=bool(part.get("sticker")),
+                    ts=message.ts,
+                    look=not message.hidden,
+                )
+            except Exception as error:
+                logger.warning(f"Could not read a picture of #{message.no}: {error}")
+            finally:
+                if path:
+                    Path(path).unlink(missing_ok=True)
+        self.store.save_parts(message)
+
+    async def _images_ready(self, messages: list[Message]) -> None:
+        """Wait a moment for the descriptions of some messages' pictures."""
+        deadline = time.monotonic() + IMAGE_WAIT
+        downloads = [self.fetching[m.id] for m in messages if m.id in self.fetching]
+        if downloads:
+            await asyncio.wait(downloads, timeout=IMAGE_WAIT)
+        fresh = [self.store.by_no(m.chat, m.no) or m for m in messages]
+        keys = [p["key"] for m in fresh for p in m.images() if p.get("key")]
+        await self.captioner.wait(keys, max(0.1, deadline - time.monotonic()))
+
+    async def _describe(self, key: str, path: Path, sticker: bool) -> str:
+        text, _, _ = await self._ask(
+            "vision",
+            self.settings.vision_model,
+            system=prompts.VISION_SYSTEM,
+            prompt=vision_prompt(
+                sticker,
+                path.stem.endswith("-a"),
+                self.settings.bot,
+                self.settings.texts,
+            ),
+            images=[str(path)],
+            timeout=VISION_TIMEOUT,
+        )
+        return text
+
+    # ---- small model calls ----
+
+    def provider_id(self, configured: str, chat: str = "") -> str:
+        """The model to use: the configured one, or the chat's own."""
+        if configured:
+            return configured
+        provider = self.context.get_using_provider(chat or None)
+        if provider is None:
+            raise RuntimeError("没有可用的对话模型")
+        return provider.meta().id
+
+    async def _ask(
+        self,
+        purpose: str,
+        provider_id: str,
+        *,
+        system: str,
+        prompt: str,
+        timeout: float,
+        images: list[str] | None = None,
+        chat: str = "",
+    ) -> tuple[str, dict[str, Any], str]:
+        """One plain model call, counted under its purpose.
+
+        Returns:
+            The text, the call's duration and tokens, and what the model was
+            thinking, when its provider tells.
+
+        Raises:
+            RuntimeError: The model answered with an error.
+        """
+        started = time.monotonic()
+        response = await asyncio.wait_for(
+            self.context.llm_generate(
+                chat_provider_id=self.provider_id(provider_id, chat),
+                system_prompt=system,
+                prompt=prompt,
+                image_urls=images or [],
+            ),
+            timeout,
+        )
+        if response.role == "err":
+            raise RuntimeError(response.completion_text or "模型返回了错误")
+        stats = {"seconds": round(time.monotonic() - started, 1), **tokens(response)}
+        self._count(purpose, stats)
+        return response.completion_text or "", stats, response.reasoning_content or ""
+
+    def _count(self, purpose: str, stats: dict[str, Any]) -> None:
+        self.store.add_usage(
+            day_key(time.time()),
+            purpose,
+            {key: stats.get(key, 0) for key in ("input", "cached", "output")},
+        )
+
+    # ---- deciding ----
+
+    def _view(self, chat: str, limit: int = 0) -> View:
+        """What the models may see of a chat.
+
+        Args:
+            chat: Chat ID.
+            limit: Most messages; the configured number when left out.
+        """
+        settings = self.settings_of(chat)
+        return load_view(
+            self.store,
+            chat,
+            settings.bot,
+            limit=limit or settings.max_messages,
+            since=time.time() - settings.max_hours * 3600,
+            step=1 if limit else WINDOW_STEP,
+            after_id=self.start_of(chat),
+        )
+
+    def start_of(self, chat: str) -> int:
+        """ID of the last message the bot was told to forget, or 0."""
+        return int(self.store.get_meta(f"start:{chat}", "0"))
+
+    def forget(self, chat: str, undo: bool = False) -> None:
+        """Hide everything said so far from the models; nothing is deleted."""
+        start = 0 if undo else self.store.newest_id(chat)
+        self.store.set_meta(f"start:{chat}", str(start))
+
+    def loop_of(self, chat: str) -> ChatLoop:
+        """The queue of a chat."""
+        if chat not in self.loops:
+            self.loops[chat] = ChatLoop(
+                chat,
+                self._judge,
+                self._timing,
+                on_decision=self._log_decision,
+                on_error=lambda error: logger.error(
+                    f"[{chat}] {type(error).__name__}: {error}", exc_info=error
+                ),
+            )
+        return self.loops[chat]
+
+    def _timing(self) -> Timing:
+        settings = self.settings
+        return Timing(
+            called_wait=settings.called_wait,
+            called_max=settings.called_wait * 3 + 1,
+            quiet_wait=settings.quiet_wait,
+            quiet_max=settings.quiet_wait * 4,
+            max_redo=int(settings.redo),
+        )
+
+    def muted_until(self, chat: str) -> float:
+        """When the bot may speak again in a chat."""
+        return float(self.store.get_meta(f"mute:{chat}", "0"))
+
+    def _check_mute(self, chat: str, message: Message, settings: Settings) -> None:
+        text = message.text()
+        if settings.heard(settings.mute_off, text):
+            self.store.set_meta(f"mute:{chat}", "0")
+        elif settings.heard(settings.mute_on, text):
+            until = time.time() + settings.mute_minutes * 60
+            self.store.set_meta(f"mute:{chat}", str(until))
+
+    async def _judge(self, chat: str, batch: list[Held]) -> Decision:
+        """Ask the small model whether to join in."""
+        settings = self.settings_of(chat)
+        new = [held.message for held in batch]
+        await self._images_ready(new)
+        view = self._view(chat, GATE_MESSAGES)
+        numbers = {message.no for message in new}
+        first = next((m.no for m in view.messages if m.no in numbers), new[0].no)
+        if is_trivial(new) and not just_spoke(view.messages, first):
+            return Decision(False, reason="只有图或语气词", source="skip")
+        system, prompt = gate_prompt(
+            view,
+            settings.bot,
+            level=settings.level,
+            new_from=first,
+            joined=self.store.replies_since(chat, time.time() - 3600, "gate"),
+            texts=await self.texts_of(chat, settings),
+        )
+        data: dict[str, Any] = {"system": system, "log": prompt}
+        try:
+            text, stats, thinking = await self._ask(
+                "gate",
+                settings.gate_model,
+                system=system,
+                prompt=prompt,
+                timeout=GATE_TIMEOUT,
+                chat=chat,
+            )
+        except Exception as error:
+            logger.warning(f"[{chat}] Deciding failed, staying quiet: {error}")
+            return Decision(False, error=f"判断模型出错：{error}", data=data)
+        decision = parse_gate(text, numbers)
+        decision.data = {**data, "raw": text, "thinking": thinking, "stats": stats}
+        return decision
+
+    def _log_decision(self, chat: str, batch: list[Held], decision: Decision) -> None:
+        stats = {
+            f"gate_{key}": value
+            for key, value in decision.data.pop("stats", {}).items()
+        }
+        stats["seen"] = [held.message.no for held in batch]
+        if decision.reply:
+            state = "writing"
+        elif decision.source == "skip":
+            state = "skip"
+        else:
+            state = "error" if decision.error else "quiet"
+        decision.log = self.store.add_decision(
+            chat,
+            source=decision.source,
+            reply=decision.reply,
+            state=state,
+            targets=decision.to or [held.message.no for held in batch][-3:],
+            point=decision.point,
+            reason=decision.error or decision.reason,
+            stats=stats,
+            detail={"gate": decision.data} if decision.data else {},
+        )
+        if decision.log % 50 == 0:
+            self.store.trim_decisions(KEEP_DETAILS, KEEP_DECISIONS)
+
+    # ---- replying ----
+
+    def features(self) -> Features:
+        """What can be used in replies right now."""
+        helper = self._star("astrbot_plugin_qq_message_plus")
+        return Features(
+            split=helper is not None,
+            at=True,
+            sticker=self.settings.stickers > 0
+            and self._star("astrbot_plugin_stealer") is not None,
+        )
+
+    def _star(self, name: str) -> Any:
+        """A running plugin's instance, or None."""
+        star = self.context.get_registered_star(name)
+        return star.star_cls if star is not None and star.activated else None
+
+    @filter.on_llm_request(priority=50)
+    async def fill_request(self, event: AstrMessageEvent, req: ProviderRequest):
+        """Replace AstrBot's conversation with the chat log.
+
+        Args:
+            event: The event that carries the reply, or a scheduled task.
+            req: The request AstrBot prepared, with persona and tools.
+        """
+        run: Run | None = event.get_extra(RUN_KEY)
+        try:
+            if run is not None:
+                await self._fill(run, req)
+            elif isinstance(event, AgentWakeupEvent):
+                await self._fill_wakeup(event, req)
+        except Exception as error:
+            logger.error(f"Could not build the request: {error}", exc_info=True)
+            if run is not None:
+                run.data["error"] = f"拼请求时出错：{error}"
+                event.stop_event()
+
+    async def _fill(self, run: Run, req: ProviderRequest) -> None:
+        settings, features = self.settings, self.features()
+        ids = {target.no for target in run.targets}
+        quoted = [
+            found
+            for target in run.targets
+            if target.reply_to
+            and (found := self.store.by_mid(run.chat, target.reply_to)) is not None
+        ]
+        recent = self.store.window(run.chat, limit=5)
+        await self._images_ready([*run.targets, *quoted, *recent])
+        view = self._view(run.chat)
+        targets = [message for message in view.messages if message.no in ids]
+        targets = targets or run.targets
+        hint = (
+            prompts.HINT_STICKER
+            if features.sticker and random.random() * 100 < settings.stickers
+            else ""
+        )
+        built = reply_prompt(
+            view,
+            run.decision,
+            targets,
+            features=features,
+            now=time.time(),
+            max_images=settings.photos,
+            texts=settings.texts,
+            facts=settings.memory,
+            diary=diary_text(self.store, run.chat, time.time())
+            if settings.memory
+            else "",
+            hint=hint,
+            added=run.redo > 0,
+        )
+        run.data["view"] = view
+        run.data["written_at"] = time.time()
+        req.system_prompt = f"{req.system_prompt or ''}\n\n{built.rules}".strip()
+        req.contexts = self._contexts(req, built.log)
+        req.prompt = built.now
+        req.image_urls = [
+            row["path"]
+            for _, key in built.images
+            if (row := self.store.image(key)) is not None
+            and Path(row["path"]).is_file()
+        ]
+        req.audio_urls = []
+        self._drop_redundant(req)
+        if features.sticker and req.func_tool is not None:
+            for name in STICKER_TOOLS:
+                req.func_tool.remove_tool(name)
+
+    async def _fill_wakeup(self, event: AgentWakeupEvent, req: ProviderRequest) -> None:
+        """Let a scheduled task see the chat it will speak in."""
+        chat = event.unified_msg_origin
+        if not self.store.window(chat, limit=1) or not self.in_scope(chat):
+            return
+        settings = self.settings
+        built = reply_prompt(
+            self._view(chat),
+            Decision(True, source="called"),
+            [],
+            features=self.features(),
+            now=time.time(),
+            max_images=0,
+            texts=settings.texts,
+            facts=settings.memory,
+            diary=diary_text(self.store, chat, time.time()) if settings.memory else "",
+        )
+        req.system_prompt = f"{req.system_prompt or ''}\n\n{built.rules}".strip()
+        req.contexts = self._contexts(req, built.log)
+        self._drop_redundant(req)
+
+    @staticmethod
+    def _contexts(req: ProviderRequest, log: str) -> list[dict[str, Any]]:
+        """The chat log in place of AstrBot's history, after the persona's examples."""
+        examples = [
+            item
+            for item in req.contexts
+            if isinstance(item, dict) and "_no_save" in item
+        ]
+        return [*examples, {"role": "user", "content": log, "_no_save": True}]
+
+    @staticmethod
+    def _drop_redundant(req: ProviderRequest) -> None:
+        req.extra_user_content_parts = [
+            part
+            for part in req.extra_user_content_parts
+            if not (
+                isinstance(part, TextPart) and part.text.startswith(REDUNDANT_PARTS)
+            )
+        ]
+
+    @filter.on_agent_begin()
+    async def keep_request(self, event: AstrMessageEvent, run_context: Any):
+        """Keep the final request, after every plugin added its part.
+
+        Args:
+            event: The event that carries the reply.
+            run_context: The agent run, holding the messages about to be sent.
+        """
+        run: Run | None = event.get_extra(RUN_KEY)
+        if run is None or not run.decision.log:
+            return
+        sent = [(m.role, message_text(m)) for m in run_context.messages]
+        tools = getattr(run_context, "tools", None)
+        self.store.update_decision(
+            run.decision.log,
+            detail={
+                "reply": {
+                    "messages": [{"role": role, "text": text} for role, text in sent],
+                    "tools": [tool.name for tool in tools.tools] if tools else [],
+                }
+            },
+        )
+
+    @filter.on_llm_response(priority=200000)
+    async def keep_response(self, event: AstrMessageEvent, response: LLMResponse):
+        """Read the answer before other plugins change it.
+
+        Runs before Claude 工具记录 (priority 100000) takes its record out.
+
+        Args:
+            event: The event that carries the reply.
+            response: The model's final answer.
+        """
+        run: Run | None = event.get_extra(RUN_KEY)
+        if run is None:
+            return
+        run.data["raw"] = response.completion_text or ""
+        run.data["thinking"] = response.reasoning_content or ""
+        run.data.setdefault("lookups", []).extend(
+            lookups(response.raw_completion, response.completion_text or "")
+        )
+        run.data["stats"] = {
+            **tokens(response),
+            "seconds": round(time.time() - run.data.get("written_at", time.time()), 1),
+        }
+
+    @filter.on_agent_done()
+    async def keep_outcome(
+        self, event: AstrMessageEvent, run_context: Any, response: LLMResponse | None
+    ):
+        """Note how the run ended and what was looked up on the way.
+
+        Args:
+            event: The event that carries the reply.
+            run_context: The finished agent run.
+            response: The final answer, if there is one.
+        """
+        run: Run | None = event.get_extra(RUN_KEY)
+        if run is None:
+            return
+        run.data["end"] = run_context.run_end_reason
+        if run_context.run_end_reason == "error":
+            run.data["error"] = str(run_context.run_error or "模型没有给出回复")[:500]
+        earlier: list[str] = []
+        thinking: list[str] = []
+        for message in run_context.messages:
+            if message.role == "assistant":
+                earlier += lookups(None, message_text(message))
+                thinking += thoughts(message)
+        if thinking:
+            # Between tool calls too, not only before the final answer.
+            run.data["thinking"] = "\n\n".join(dict.fromkeys(thinking))
+        run.data["lookups"] = list(
+            dict.fromkeys([*earlier, *run.data.get("lookups", [])])
+        )
+
+    @filter.on_decorating_result(priority=350)
+    async def compose(self, event: AstrMessageEvent):
+        """Check the finished reply and turn it into a QQ message.
+
+        Runs before QQ 消息增强 (300 and 0), which splits the text and turns
+        "/表情名" into faces.
+
+        Args:
+            event: The event that carries the reply.
+        """
+        run: Run | None = event.get_extra(RUN_KEY)
+        result = event.get_result()
+        if run is None or result is None or not result.is_llm_result():
+            return
+        if run.data.get("end") == "error":
+            logger.warning(f"[{run.chat}] No reply: {run.data.get('error')}")
+            excuse = event.get_extra(PERSONA_ERROR_EXTRA)
+            result.chain = [Plain(excuse)] if excuse and run.called else []
+            return
+        if self.muted_until(run.chat) > time.time():
+            run.data["state"] = "muted"
+            result.chain = []
+            return
+        if not self.loop_of(run.chat).may_send(run):
+            result.chain = []
+            return
+        text = "".join(c.text for c in result.chain if isinstance(c, Plain))
+        others = [c for c in result.chain if not isinstance(c, Plain)]
+        reply = self._parse(run, text)
+        run.data["reply"] = reply
+        if reply.silent:
+            run.data.setdefault("state", "silent")
+            result.chain = []
+            return
+        if not reply.text and reply.sticker and not others:
+            result.chain = []
+            if not await self._send_sticker(event, run, reply.sticker) and run.called:
+                # Nothing fits the mood; being called still deserves a sign.
+                face = reply.sticker if reply.sticker in FACE_NAMES.values() else "汪汪"
+                result.chain = [Plain(f"/{face}")]
+            reply.sticker = ""
+            return
+        result.chain = [*self._chain(event, run, reply.text), *others]
+
+    def _parse(self, run: Run, text: str) -> ParsedReply:
+        """Clean the model's text and apply the rules it tends to forget."""
+        settings = self.settings_of(run.chat)
+        view: View = run.data["view"]
+        reply = parse_reply(
+            text,
+            bot=settings.bot,
+            names=name_index(view.members, view.log.labels),
+            features=self.features(),
+            numbers={message.no for message in view.messages},
+        )
+        # Someone among those being answered took their message back.
+        gone = {target.no for target in run.targets if target.recalled}
+        reply.text = drop_parts(reply.text, gone)
+        if gone and not reply.text and not reply.sticker:
+            run.data["state"] = "recalled"
+            reply.silent = True
+        mine = [m for m in self.store.window(run.chat, limit=60) if m.is_self]
+        if settings.limit_faces and mine:
+            shown = "".join(
+                f"/{p['name']}" if p["t"] == "face" else str(p.get("text") or "")
+                for p in mine[-1].parts
+            )
+            reply.text = limit_faces(reply.text, shown)
+        if not run.called and reply.text in {m.text() for m in mine[-5:]}:
+            # Joining in with the same words again is worse than silence.
+            reply.silent = True
+        return reply
+
+    def _chain(self, event: AstrMessageEvent, run: Run, text: str) -> list[Any]:
+        """Text with quotes and mentions as message components."""
+        last = next((t for t in reversed(run.targets) if not t.recalled), None)
+        passed = len(self.store.newer(run.chat, last)) if last is not None else 0
+        people = {target.uid for target in run.targets}
+        quote = passed >= QUOTE_AFTER or (run.called and len(people) > 1)
+        target_mid = last.mid if last is not None else ""
+
+        def find(number: int) -> str:
+            found = self.store.by_no(run.chat, number)
+            return found.mid if found is not None and not found.recalled else ""
+
+        private = event.is_private_chat()
+        pieces = split_quotes(
+            text,
+            find,
+            default=target_mid if quote and not private else "",
+            plain="" if quote else target_mid,
+        )
+        chain: list[Any] = []
+        for index, (mid, piece) in enumerate(pieces):
+            if mid:
+                chain.append(Reply(id=mid))
+            ending = SPLIT if index < len(pieces) - 1 else ""
+            for number, words in enumerate(
+                re.split(r"\[@(\d{5,12})\] ?", piece + ending)
+            ):
+                if number % 2 and not private:
+                    chain.append(At(qq=words))
+                elif number % 2 == 0 and words:
+                    chain.append(Plain(words))
+        return chain
+
+    @filter.after_message_sent()
+    async def follow_up(self, event: AstrMessageEvent):
+        """Send the sticker the model asked for, and follow /reset and /new.
+
+        Args:
+            event: The event whose result was sent.
+        """
+        if event.get_extra(RESET_EXTRA) and qq.raw_event(event) is not None:
+            self.forget(self.chat_of(event))
+            return
+        run: Run | None = event.get_extra(RUN_KEY)
+        reply: ParsedReply | None = run.data.get("reply") if run is not None else None
+        if reply is not None and reply.sticker:
+            meaning, reply.sticker = reply.sticker, ""
+            await self._send_sticker(event, run, meaning)
+
+    async def _send_sticker(
+        self, event: AstrMessageEvent, run: Run, meaning: str
+    ) -> bool:
+        """Pick a sticker by its meaning from 表情包小偷 and send it."""
+        stealer = self._star("astrbot_plugin_stealer")
+        if stealer is None:
+            return False
+        try:
+            if not stealer.is_send_enabled_for_event(event):
+                return False
+            index = await asyncio.to_thread(stealer.db_service.get_index_cache_readonly)
+            selector = stealer.meme_selector
+            found = await asyncio.wait_for(
+                selector.smart_search(meaning, limit=5, idx=index, event=event), 10
+            )
+            used = run.data.setdefault(
+                "recent_stickers", self._recent_stickers(run.chat)
+            )
+            for path, description, *_ in found:
+                if path in used or not selector.is_path_allowed_for_event(path, event):
+                    continue
+                run.data["sticker"] = f"{meaning}（{description}）"
+                if not await selector.send_emoji_message(event, path):
+                    return False
+                self._keep_recent_sticker(run.chat, path)
+                await selector.record_emoji_usage(path, trigger="auto")
+                return True
+        except Exception as error:
+            logger.warning(f"[{run.chat}] Could not send a sticker: {error}")
+        return False
+
+    def _recent_stickers(self, chat: str) -> list[str]:
+        return self.store.get_meta(f"stickers:{chat}").splitlines()
+
+    def _keep_recent_sticker(self, chat: str, path: str) -> None:
+        recent = [path, *self._recent_stickers(chat)][:10]
+        self.store.set_meta(f"stickers:{chat}", "\n".join(recent))
+
+    def _silence_errors(self, event: AstrMessageEvent, run: Run) -> None:
+        """Keep AstrBot's error reports out of the group."""
+        original = event.send
+
+        async def send(message: MessageChain) -> None:
+            text = message.get_plain_text()
+            excuse = event.get_extra(PERSONA_ERROR_EXTRA)
+            if text.startswith(ERROR_TEXTS) or text == event.get_extra(ERROR_EXTRA):
+                run.data["error"] = text[:500]
+                logger.warning(f"[{run.chat}] Error not sent to the chat: {text[:300]}")
+                return
+            if text == excuse and not run.called:
+                return
+            await original(message)
+
+        event.send = send
+
+    def _finish(self, run: Run, event: AstrMessageEvent) -> None:
+        """The event is through; write down how it went and let the chat go on."""
+        sent: list[Message] = run.data.get("sent", [])
+        reply: ParsedReply | None = run.data.get("reply")
+        if sent:
+            state = "sent"
+        elif run.data.get("state"):
+            state = run.data["state"]
+        elif event.is_stopped() or event.get_extra("agent_user_aborted"):
+            state = "stopped"
+        else:
+            state = "error"
+            run.data.setdefault("error", "没有发出任何消息")
+        stats = {f"reply_{k}": v for k, v in run.data.get("stats", {}).items()}
+        if sent:
+            stats["wait"] = round(run.data["sent_at"] - run.first_seen, 1)
+            stats["sent"] = [message.no for message in sent]
+            if run.data.get("state") == "recalled":
+                stats["cut"] = True
+        if run.redo:
+            stats["redo"] = run.redo
+        if run.data.get("stats"):
+            self._count("reply", run.data["stats"])
+        output = reply.text.replace(SPLIT, "\n") if reply is not None else ""
+        if sent:
+            view = make_view(self.store, run.chat, self.settings_of(run.chat).bot, sent)
+            output = "\n".join(view.log.body(message) for message in sent)
+        try:
+            self.store.update_decision(
+                run.decision.log,
+                state=state,
+                output=output,
+                stats=stats,
+                detail={
+                    "raw": run.data.get("raw", ""),
+                    "thinking": run.data.get("thinking", ""),
+                    "error": run.data.get("error", ""),
+                    "lookups": run.data.get("lookups", []),
+                },
+            )
+        except Exception as error:
+            logger.error(f"Could not log a reply: {error}", exc_info=True)
+        finally:
+            run.done.set()
+
+    # ---- the bot's own messages ----
+
+    def _record_sent(
+        self, platform_id: str, action: str, params: dict[str, Any], mid: str
+    ) -> None:
+        """Store a message that just went out, whoever sent it."""
+        if params.get("group_id"):
+            chat = qq.group_chat(platform_id, params["group_id"])
+        else:
+            chat = qq.private_chat(platform_id, params.get("user_id"))
+        if not self.in_scope(chat):
+            return
+        parts, reply_to = qq.sent_parts(action, params)
+        if not parts:
+            return
+        run = CURRENT_RUN.get()
+        run = run if run is not None and run.chat == chat else None
+        note = ""
+        if run is not None and not run.data.get("sent"):
+            note = note_text(run.data.get("lookups", []))
+        message = Message(
+            chat=chat,
+            uid="",
+            name=self.settings_of(chat).bot,
+            ts=time.time(),
+            parts=parts,
+            mid=mid,
+            reply_to=reply_to,
+            is_self=True,
+            note=note,
+        )
+        caption = run.data.pop("sticker", "") if run is not None else ""
+        pictures = [(part, qq.image_bytes(part)) for part in message.images()]
+        for part in message.images():
+            part.pop("url", None)
+            part.pop("file", None)
+            # Readable at once, also while the picture is being looked at.
+            part["hint"] = caption or part.get("hint") or ""
+        self.store.add(message)
+        if run is not None:
+            run.data.setdefault("sent", []).append(message)
+            run.data.setdefault("sent_at", time.monotonic())
+        if any(data for _, data in pictures):
+            self._spawn(self._keep_own_images(message, pictures, caption))
+
+    async def _keep_own_images(
+        self, message: Message, pictures: list[tuple[Any, bytes | None]], caption: str
+    ) -> None:
+        for part, data in pictures:
+            if data is None:
+                continue
+            try:
+                part["key"] = await self.captioner.add(
+                    data,
+                    sticker=bool(part.get("sticker")),
+                    ts=message.ts,
+                    caption=caption,
+                )
+            except Exception as error:
+                logger.warning(f"Could not keep a sent picture: {error}")
+        self.store.save_parts(message)
+
+    # ---- remembering people ----
+
+    def _maybe_learn(self, chat: str) -> None:
+        settings = self.settings
+        if not settings.memory or chat in self.learning:
+            return
+        if time.time() - self.learn_failures.get(chat, (0, 0))[1] < LEARN_RETRY_SECONDS:
+            return
+        last = int(self.store.get_meta(f"learned:{chat}", "0"))
+        if self.store.count_after(chat, last) >= settings.memory_every:
+            self._spawn(self.learn(chat))
+
+    async def learn(self, chat: str) -> dict[str, Any]:
+        """Read the messages since the last time and update the memory.
+
+        Args:
+            chat: Chat ID.
+
+        Returns:
+            Counts for the page, or an error text.
+        """
+        if chat in self.learning:
+            return {"error": "正在整理，等一下再试"}
+        self.learning.add(chat)
+        settings = self.settings_of(chat)
+        report: dict[str, Any] = {"ts": time.time()}
+        new: list[Message] = []
+        try:
+            last = int(self.store.get_meta(f"learned:{chat}", "0"))
+            new = self.store.after_id(chat, last, settings.memory_every + 50)
+            if not new:
+                return {"messages": 0, "people": 0}
+            # One diary entry covers one day, so a batch ends at midnight.
+            day = day_key(new[0].ts)
+            new = [m for m in new if day_key(m.ts) == day] or new[:1]
+            lead = self.store.window(chat, limit=MEMORY_OVERLAP, before_id=new[0].id)
+            view = make_view(self.store, chat, settings.bot, [*lead, *new])
+            asked = memory.memory_prompt(
+                self.store, chat, view, settings.bot, day=day, texts=settings.texts
+            )
+            source = (new[0].no, new[-1].no)
+            report.update(
+                day=day,
+                first=source[0],
+                last=source[1],
+                system=asked.system,
+                prompt=asked.prompt,
+            )
+            text, stats, thinking = await self._ask(
+                "memory",
+                settings.memory_model,
+                system=asked.system,
+                prompt=asked.prompt,
+                timeout=MEMORY_TIMEOUT,
+                chat=chat,
+            )
+            report.update(raw=text, thinking=thinking, stats=stats)
+            learned = memory.parse_memory(text)
+            changed = memory.apply_memory(
+                self.store, chat, view, asked, learned, settings.names, source
+            )
+            if learned.diary:
+                self.store.set_diary(chat, day, learned.diary)
+            self.store.set_meta(f"learned:{chat}", str(max(m.id for m in new)))
+            self.learn_failures.pop(chat, None)
+            await asyncio.to_thread(self.captioner.trim, MAX_IMAGE_BYTES)
+            logger.info(f"[{chat}] Read {len(new)} messages, {changed} people changed")
+            return {"messages": len(new), "people": changed, **stats}
+        except Exception as error:
+            logger.warning(f"[{chat}] Updating the memory failed: {error}")
+            report["error"] = str(error) or type(error).__name__
+            failures = self.learn_failures.get(chat, (0, 0))[0] + 1
+            if failures >= LEARN_ATTEMPTS and new:
+                # Something in these messages keeps failing; go on without them.
+                self.store.set_meta(f"learned:{chat}", str(max(m.id for m in new)))
+                failures = 0
+            self.learn_failures[chat] = (failures, time.time())
+            return {"error": report["error"]}
+        finally:
+            self.learning.discard(chat)
+            if "prompt" in report:
+                self.store.set_meta(
+                    f"learning:{chat}", json.dumps(report, ensure_ascii=False)
+                )
+
+    # ---- tools for the model ----
+
+    @filter.llm_tool(name="search_chat")
+    async def search_chat(
+        self,
+        event: AstrMessageEvent,
+        keywords: str = "",
+        person: str = "",
+        day: str = "",
+        around: int = 0,
+        page: int = 1,
+    ):
+        """查这个聊天以前的全部记录，哪天的都有，是原话，也会翻你的日记和记得的事。眼前的聊天记录里没有、又聊到以前的事时用：昨天聊了什么、谁说过什么、之前发过什么图、某件事的经过。
+
+        Args:
+            keywords(string): 关键词，用空格分开，要同时出现。图片用画面内容搜。只想看某天聊了什么就留空。
+            person(string): 只看谁说的，填名字或 QQ 号。不限就留空。
+            day(string): 只看哪天，写「昨天」「前天」，或者 2026-12-17 这样的日期。不限就留空。
+            around(number): 填一条消息的编号，看它前后各 20 条。不用就填 0。
+            page(number): 第几页，从 1 开始。
+        """
+        chat = event.unified_msg_origin
+        if qq.raw_event(event) is not None:
+            chat = self.chat_of(event)
+        return look_up(
+            self.store,
+            chat,
+            self.settings_of(chat).bot,
+            keywords=str(keywords or ""),
+            person=str(person or ""),
+            day=str(day or ""),
+            around=int(around or 0),
+            page=int(page or 1),
+            now=time.time(),
+        )
+
+    @filter.llm_tool(name="remember")
+    async def remember_fact(self, event: AstrMessageEvent, person: str, fact: str):
+        """长期记住关于某个群友的一件事，包括他希望你怎么叫他。只在对方明确要你记住时用；平时聊到的事会自动记，不用管。
+
+        Args:
+            person(string): 关于谁，填名字或 QQ 号。
+            fact(string): 要记住的事，一句话。
+        """
+        chat = self.chat_of(event)
+        found = find_members(self.store.members(chat), str(person or ""))
+        fact = re.sub(r"\s+", " ", str(fact or "")).strip()[: memory.MAX_FACT_CHARS]
+        if len(found) != 1 or not fact:
+            return f"没法确定「{person}」是谁，没记上。"
+        facts = [item for item in found[0]["facts"] if item["text"] != fact]
+        facts.append({"text": fact, "ts": time.time(), "pinned": True})
+        self.store.update_member(chat, found[0]["uid"], facts=facts)
+        return "记住了。"
+
+
+def tokens(response: LLMResponse) -> dict[str, int]:
+    """Token counts of a model call."""
+    usage = response.usage
+    if usage is None:
+        return {}
+    return {
+        "input": usage.input,
+        "cached": usage.input_cached,
+        "output": usage.output,
+    }
+
+
+def message_text(message: Any) -> str:
+    """The text of an agent message, with other content as markers."""
+    content = message.content
+    if isinstance(content, str) or content is None:
+        return content or ""
+    pieces = []
+    for part in content:
+        kind = getattr(part, "type", "")
+        if kind == "text":
+            pieces.append(part.text)
+        elif kind == "image_url":
+            pieces.append("[图片原图]")
+    return "\n".join(pieces)
+
+
+def thoughts(message: Any) -> list[str]:
+    """What a model was thinking before one of its messages."""
+    content = message.content if isinstance(message.content, list) else []
+    return [part.think for part in content if part.type == "think" and part.think]

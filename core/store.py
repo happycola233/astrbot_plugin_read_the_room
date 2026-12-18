@@ -1,0 +1,933 @@
+"""SQLite storage: messages, image descriptions, decisions and memory.
+
+Everything the bot knows about a chat lives here, so a restart or a config
+change never wipes the context.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import threading
+import time
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+from .models import Message
+
+# Each entry upgrades the schema by one version. Never edit a released entry;
+# append a new one instead.
+MIGRATIONS = (
+    """
+    CREATE TABLE messages(
+        id INTEGER PRIMARY KEY,
+        chat TEXT NOT NULL,
+        no INTEGER NOT NULL,
+        mid TEXT NOT NULL DEFAULT '',
+        uid TEXT NOT NULL,
+        name TEXT NOT NULL,
+        ts REAL NOT NULL,
+        is_self INTEGER NOT NULL DEFAULT 0,
+        parts TEXT NOT NULL,
+        plain TEXT NOT NULL DEFAULT '',
+        reply_to TEXT NOT NULL DEFAULT '',
+        recalled REAL NOT NULL DEFAULT 0,
+        recalled_by TEXT NOT NULL DEFAULT '',
+        hidden INTEGER NOT NULL DEFAULT 0,
+        note TEXT NOT NULL DEFAULT '',
+        UNIQUE(chat, no)
+    );
+    CREATE INDEX messages_time ON messages(chat, ts, id);
+    CREATE UNIQUE INDEX messages_mid ON messages(chat, mid) WHERE mid <> '';
+    CREATE TABLE images(
+        key TEXT PRIMARY KEY,
+        sticker INTEGER NOT NULL DEFAULT 0,
+        path TEXT NOT NULL DEFAULT '',
+        caption TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        error TEXT NOT NULL DEFAULT '',
+        seen INTEGER NOT NULL DEFAULT 1,
+        first_ts REAL NOT NULL,
+        last_ts REAL NOT NULL,
+        edited INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX images_recent ON images(last_ts);
+    CREATE TABLE message_images(
+        key TEXT NOT NULL,
+        message_id INTEGER NOT NULL,
+        PRIMARY KEY(key, message_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE decisions(
+        id INTEGER PRIMARY KEY,
+        chat TEXT NOT NULL,
+        ts REAL NOT NULL,
+        source TEXT NOT NULL,
+        reply INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        targets TEXT NOT NULL DEFAULT '[]',
+        point TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT '',
+        output TEXT NOT NULL DEFAULT '',
+        stats TEXT NOT NULL DEFAULT '{}',
+        detail TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX decisions_time ON decisions(chat, ts);
+    CREATE TABLE members(
+        chat TEXT NOT NULL,
+        uid TEXT NOT NULL,
+        name TEXT NOT NULL,
+        names TEXT NOT NULL DEFAULT '[]',
+        call TEXT NOT NULL DEFAULT '',
+        aliases TEXT NOT NULL DEFAULT '[]',
+        messages INTEGER NOT NULL DEFAULT 0,
+        last_ts REAL NOT NULL DEFAULT 0,
+        facts TEXT NOT NULL DEFAULT '[]',
+        facts_ts REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(chat, uid)
+    );
+    CREATE TABLE diary(
+        chat TEXT NOT NULL,
+        day TEXT NOT NULL,
+        text TEXT NOT NULL,
+        PRIMARY KEY(chat, day)
+    );
+    CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    """,
+)
+MAX_NAMES = 5
+
+
+class Store:
+    """All reads and writes of the plugin's database."""
+
+    def __init__(self, path: str | Path):
+        self.path = str(path)
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(self.path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        with self.lock:
+            if self.path != ":memory:":
+                self.db.execute("PRAGMA journal_mode=WAL")
+                self.db.execute("PRAGMA synchronous=NORMAL")
+            version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            for number, script in enumerate(MIGRATIONS[version:], version + 1):
+                self.db.executescript(
+                    f"BEGIN;{script};PRAGMA user_version={number};COMMIT;"
+                )
+
+    def close(self) -> None:
+        """Close the database."""
+        with self.lock:
+            self.db.close()
+
+    def _rows(self, sql: str, args: Iterable[Any] = ()) -> list[sqlite3.Row]:
+        with self.lock:
+            return self.db.execute(sql, tuple(args)).fetchall()
+
+    def _write(self, sql: str, args: Iterable[Any] = ()) -> int:
+        with self.lock, self.db:
+            return self.db.execute(sql, tuple(args)).rowcount
+
+    # ---- messages ----
+
+    @staticmethod
+    def _message(row: sqlite3.Row) -> Message:
+        return Message(
+            chat=row["chat"],
+            uid=row["uid"],
+            name=row["name"],
+            ts=row["ts"],
+            parts=json.loads(row["parts"]),
+            mid=row["mid"],
+            reply_to=row["reply_to"],
+            is_self=bool(row["is_self"]),
+            recalled=row["recalled"],
+            recalled_by=row["recalled_by"],
+            hidden=bool(row["hidden"]),
+            note=row["note"],
+            no=row["no"],
+            id=row["id"],
+        )
+
+    @staticmethod
+    def _plain(message: Message) -> str:
+        """Searchable text of a message: what was typed, said or shared."""
+        return " ".join(
+            str(part.get("text") or part.get("name") or "").strip()
+            for part in message.parts
+            if part.get("t") in ("text", "voice", "card", "forward", "file")
+        ).strip()
+
+    def add(self, message: Message) -> bool:
+        """Store a message and give it the chat's next number.
+
+        Args:
+            message: The message; ``no`` and ``id`` are filled in.
+
+        Returns:
+            False when a message with the same platform ID is already stored,
+            in which case ``message`` takes over the stored number.
+        """
+        # QQ counts whole seconds. With a fraction, one of the bot's messages
+        # would sort behind others that came after it in the same second.
+        message.ts = float(int(message.ts))
+        with self.lock, self.db:
+            if message.mid:
+                row = self.db.execute(
+                    "SELECT id, no FROM messages WHERE chat=? AND mid=?",
+                    (message.chat, message.mid),
+                ).fetchone()
+                if row:
+                    message.id, message.no = row["id"], row["no"]
+                    return False
+            message.no = self.db.execute(
+                "SELECT COALESCE(MAX(no), 0) + 1 FROM messages WHERE chat=?",
+                (message.chat,),
+            ).fetchone()[0]
+            message.id = self.db.execute(
+                "INSERT INTO messages(chat, no, mid, uid, name, ts, is_self, parts,"
+                " plain, reply_to, hidden, note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    message.chat,
+                    message.no,
+                    message.mid,
+                    message.uid,
+                    message.name,
+                    message.ts,
+                    int(message.is_self),
+                    json.dumps(message.parts, ensure_ascii=False),
+                    self._plain(message),
+                    message.reply_to,
+                    int(message.hidden),
+                    message.note,
+                ),
+            ).lastrowid
+            self._link_images(message)
+            if not message.is_self and not message.hidden:
+                self._touch_member(message)
+        return True
+
+    def _link_images(self, message: Message) -> None:
+        self.db.executemany(
+            "INSERT OR IGNORE INTO message_images(key, message_id) VALUES(?,?)",
+            [(part["key"], message.id) for part in message.images() if part.get("key")],
+        )
+
+    def _touch_member(self, message: Message) -> None:
+        row = self.db.execute(
+            "SELECT names, last_ts FROM members WHERE chat=? AND uid=?",
+            (message.chat, message.uid),
+        ).fetchone()
+        names = json.loads(row["names"]) if row else []
+        if message.name in names:
+            names.remove(message.name)
+        names = [message.name, *names][:MAX_NAMES]
+        self.db.execute(
+            "INSERT INTO members(chat, uid, name, names, messages, last_ts)"
+            " VALUES(?,?,?,?,1,?) ON CONFLICT(chat, uid) DO UPDATE SET"
+            " name=excluded.name, names=excluded.names, messages=messages+1,"
+            " last_ts=MAX(last_ts, excluded.last_ts)",
+            (
+                message.chat,
+                message.uid,
+                message.name,
+                json.dumps(names, ensure_ascii=False),
+                message.ts,
+            ),
+        )
+
+    def save_parts(self, message: Message) -> None:
+        """Write back parts changed after the message was stored."""
+        with self.lock, self.db:
+            self.db.execute(
+                "UPDATE messages SET parts=?, plain=? WHERE id=?",
+                (
+                    json.dumps(message.parts, ensure_ascii=False),
+                    self._plain(message),
+                    message.id,
+                ),
+            )
+            self._link_images(message)
+
+    def recall(
+        self, chat: str, mid: str, by: str = "", ts: float = 0
+    ) -> Message | None:
+        """Mark a message as withdrawn; its content is kept.
+
+        Args:
+            chat: Chat ID.
+            mid: Platform message ID.
+            by: Who withdrew it, when that was not its sender.
+            ts: When it was withdrawn.
+
+        Returns:
+            The message, or None when it was never stored.
+        """
+        self._write(
+            "UPDATE messages SET recalled=?, recalled_by=?"
+            " WHERE chat=? AND mid=? AND recalled=0",
+            (ts or time.time(), by, chat, mid),
+        )
+        return self.by_mid(chat, mid)
+
+    def by_mid(self, chat: str, mid: str) -> Message | None:
+        """The message with a platform message ID."""
+        rows = self._rows("SELECT * FROM messages WHERE chat=? AND mid=?", (chat, mid))
+        return self._message(rows[0]) if rows else None
+
+    def by_no(self, chat: str, no: int) -> Message | None:
+        """The message with a running number."""
+        rows = self._rows("SELECT * FROM messages WHERE chat=? AND no=?", (chat, no))
+        return self._message(rows[0]) if rows else None
+
+    def numbered(self, chat: str, first: int, last: int, limit: int) -> list[Message]:
+        """The messages with these running numbers, also what models never see."""
+        rows = self._rows(
+            "SELECT * FROM messages WHERE chat=? AND no BETWEEN ? AND ?"
+            " ORDER BY ts, id LIMIT ?",
+            (chat, first, last, limit),
+        )
+        return [self._message(row) for row in rows]
+
+    def window(
+        self,
+        chat: str,
+        *,
+        limit: int,
+        since: float = 0,
+        step: int = 1,
+        before_id: int = 0,
+        after_id: int = 0,
+        everything: bool = False,
+    ) -> list[Message]:
+        """The latest messages of a chat, oldest first.
+
+        Args:
+            chat: Chat ID.
+            limit: Most messages to return.
+            since: Leave out messages older than this timestamp.
+            step: Let the start move in jumps of this many messages. The text
+                before it then stays the same between requests, so providers
+                that cache prefixes automatically can reuse it.
+            before_id: Only messages stored before this one, when set.
+            after_id: Only messages stored after this one.
+            everything: Include what the models never see.
+
+        Returns:
+            At most ``limit`` messages.
+        """
+        rows = self._rows(
+            "SELECT * FROM messages WHERE chat=? AND ts>=? AND id>?"
+            + ("" if everything else " AND hidden=0")
+            + (" AND id<?" if before_id else "")
+            + " ORDER BY ts DESC, id DESC LIMIT ?",
+            (chat, since, after_id, *([before_id] if before_id else []), limit),
+        )
+        messages = [self._message(row) for row in reversed(rows)]
+        if step > 1 and len(messages) == limit:
+            for index, message in enumerate(messages[:step]):
+                if message.no % step == 1:
+                    return messages[index:]
+        return messages
+
+    def newer(self, chat: str, message: Message) -> list[Message]:
+        """Messages that came after ``message`` in the chat."""
+        return [
+            self._message(row)
+            for row in self._rows(
+                "SELECT * FROM messages WHERE chat=? AND (ts>? OR (ts=? AND id>?))"
+                " ORDER BY ts, id LIMIT 500",
+                (chat, message.ts, message.ts, message.id),
+            )
+        ]
+
+    def newest_id(self, chat: str) -> int:
+        """ID of the message stored last, or 0."""
+        return (
+            self._rows("SELECT MAX(id) FROM messages WHERE chat=?", (chat,))[0][0] or 0
+        )
+
+    def after_id(self, chat: str, message_id: int, limit: int) -> list[Message]:
+        """Messages stored after an ID, oldest first."""
+        return [
+            self._message(row)
+            for row in self._rows(
+                "SELECT * FROM messages WHERE chat=? AND id>? AND hidden=0"
+                " ORDER BY id LIMIT ?",
+                (chat, message_id, limit),
+            )
+        ]
+
+    def resembles(self, message: Message) -> bool:
+        """Whether the same person's same words are already stored.
+
+        History fetched from QQ may carry other message IDs than the live
+        events did.
+        """
+        rows = self._rows(
+            "SELECT plain FROM messages WHERE chat=? AND ABS(ts-?)<=2"
+            " AND (uid=? OR is_self=?) AND (mid=? OR plain=?)",
+            (
+                message.chat,
+                message.ts,
+                message.uid,
+                int(message.is_self) or -1,
+                message.mid,
+                self._plain(message),
+            ),
+        )
+        return bool(rows)
+
+    def count_after(self, chat: str, message_id: int) -> int:
+        """How many messages were stored after an ID."""
+        return self._rows(
+            "SELECT COUNT(*) FROM messages WHERE chat=? AND id>? AND hidden=0",
+            (chat, message_id),
+        )[0][0]
+
+    def around(self, chat: str, message: Message, count: int) -> list[Message]:
+        """A message with the ones the models may see before and after it."""
+        seen = " FROM messages WHERE chat=? AND hidden=0 AND recalled=0 AND "
+        place = (chat, message.ts, message.ts, message.id, count)
+        before = self._rows(
+            f"SELECT *{seen}(ts<? OR (ts=? AND id<=?)) ORDER BY ts DESC, id DESC LIMIT ?",
+            (*place[:-1], count + 1),
+        )
+        after = self._rows(
+            f"SELECT *{seen}(ts>? OR (ts=? AND id>?)) ORDER BY ts, id LIMIT ?", place
+        )
+        return [self._message(row) for row in [*reversed(before), *after]]
+
+    def search(
+        self,
+        chat: str,
+        words: Iterable[str] = (),
+        *,
+        uid: str = "",
+        kind: str = "",
+        since: float = 0,
+        until: float = 0,
+        limit: int = 20,
+        page: int = 1,
+        oldest_first: bool = False,
+        everything: bool = False,
+    ) -> tuple[list[Message], int]:
+        """Find messages that hold every word.
+
+        Image descriptions count too, so a picture can be found by what it
+        shows.
+
+        Args:
+            chat: Chat ID.
+            words: Words that must all appear.
+            uid: Only messages of this member.
+            kind: ``self`` for the bot's own, ``recalled`` for withdrawn ones.
+            since: Not before this timestamp, when set.
+            until: Before this timestamp, when set.
+            limit: Messages per page.
+            page: Page number, from 1.
+            oldest_first: Count pages from the oldest message on.
+            everything: Include withdrawn messages and ignored people, and
+                look into nicknames as well.
+
+        Returns:
+            The page in chat order, and how many messages match in total.
+        """
+        where, args = ["m.chat=?"], [chat]
+        if not everything:
+            where += ["m.recalled=0", "m.hidden=0"]
+        for word in words:
+            pattern = "%" + re.sub(r"([\\%_])", r"\\\1", word) + "%"
+            places = [
+                "m.plain LIKE ? ESCAPE '\\'",
+                "m.id IN (SELECT mi.message_id FROM message_images mi JOIN images i"
+                " ON i.key=mi.key WHERE i.caption LIKE ? ESCAPE '\\')",
+            ]
+            if everything:
+                places.append("m.name LIKE ? ESCAPE '\\'")
+            where.append(f"({' OR '.join(places)})")
+            args += [pattern] * len(places)
+        if kind == "self":
+            where.append("m.is_self=1")
+        elif kind == "recalled":
+            where.append("m.recalled>0")
+        for clause, value in (("m.uid=?", uid), ("m.ts>=?", since), ("m.ts<?", until)):
+            if value:
+                where.append(clause)
+                args.append(value)
+        clause = " AND ".join(where)
+        order = "ASC" if oldest_first else "DESC"
+        total = self._rows(f"SELECT COUNT(*) FROM messages m WHERE {clause}", args)[0][
+            0
+        ]
+        rows = self._rows(
+            f"SELECT m.* FROM messages m WHERE {clause}"
+            f" ORDER BY m.ts {order}, m.id {order} LIMIT ? OFFSET ?",
+            (*args, limit, (max(1, page) - 1) * limit),
+        )
+        found = [self._message(row) for row in rows]
+        return (found if oldest_first else found[::-1]), total
+
+    def speakers(self, chat: str) -> list[dict[str, Any]]:
+        """Everyone who ever wrote in a chat, the most active first."""
+        return [
+            dict(row)
+            for row in self._rows(
+                "SELECT uid, name, COUNT(*) AS messages, MAX(id) FROM messages"
+                " WHERE chat=? AND is_self=0 GROUP BY uid ORDER BY messages DESC",
+                (chat,),
+            )
+        ]
+
+    def chats(self) -> list[dict[str, Any]]:
+        """Every chat with its message count and last activity."""
+        return [
+            dict(row)
+            for row in self._rows(
+                "SELECT chat, COUNT(*) AS messages, MAX(ts) AS last_ts"
+                " FROM messages GROUP BY chat ORDER BY last_ts DESC"
+            )
+        ]
+
+    # ---- images ----
+
+    def see_image(
+        self, key: str, *, sticker: bool, path: str, ts: float
+    ) -> sqlite3.Row:
+        """Register an image and return its row."""
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO images(key, sticker, path, first_ts, last_ts)"
+                " VALUES(?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET seen=seen+1,"
+                " last_ts=MAX(last_ts, excluded.last_ts),"
+                " path=CASE WHEN excluded.path<>'' THEN excluded.path ELSE path END",
+                (key, int(sticker), path, ts, ts),
+            )
+            return self.db.execute(
+                "SELECT * FROM images WHERE key=?", (key,)
+            ).fetchone()
+
+    def image(self, key: str) -> sqlite3.Row | None:
+        """One image row."""
+        rows = self._rows("SELECT * FROM images WHERE key=?", (key,))
+        return rows[0] if rows else None
+
+    def set_caption(
+        self, key: str, caption: str, *, error: str = "", edited: bool = False
+    ) -> None:
+        """Store the description of an image, or why there is none."""
+        self._write(
+            "UPDATE images SET caption=?, status=?, error=?, edited=MAX(edited, ?)"
+            " WHERE key=?",
+            (caption, "failed" if error else "done", error, int(edited), key),
+        )
+
+    def set_sticker(self, key: str, sticker: bool) -> None:
+        """Say whether a picture is used as a sticker."""
+        self._write("UPDATE images SET sticker=? WHERE key=?", (int(sticker), key))
+
+    def captions(self, messages: Iterable[Message]) -> dict[str, str]:
+        """Descriptions of all images in some messages, by image key.
+
+        Also marks the image parts as sticker or photo, which is only known
+        for sure once a picture was looked at.
+        """
+        parts: dict[str, list[dict[str, Any]]] = {}
+        for message in messages:
+            for part in message.images():
+                if part.get("key"):
+                    parts.setdefault(part["key"], []).append(part)
+        found: dict[str, str] = {}
+        ordered = sorted(parts)
+        for start in range(0, len(ordered), 400):
+            chunk = ordered[start : start + 400]
+            for row in self._rows(
+                "SELECT key, caption, sticker FROM images"
+                f" WHERE key IN ({','.join('?' * len(chunk))})",
+                chunk,
+            ):
+                if row["caption"]:
+                    found[row["key"]] = row["caption"]
+                    for part in parts[row["key"]]:
+                        part["sticker"] = bool(row["sticker"])
+        return found
+
+    def list_images(
+        self, *, query: str = "", kind: str = "", page: int = 1, size: int = 40
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Images for the management page, most recent first."""
+        where, args = ["1=1"], []
+        if query:
+            where.append("caption LIKE ?")
+            args.append(f"%{query}%")
+        if kind == "sticker":
+            where.append("sticker=1")
+        elif kind == "photo":
+            where.append("sticker=0")
+        elif kind == "failed":
+            where.append("status='failed'")
+        clause = " AND ".join(where)
+        total = self._rows(f"SELECT COUNT(*) FROM images WHERE {clause}", args)[0][0]
+        rows = self._rows(
+            f"SELECT * FROM images WHERE {clause} ORDER BY last_ts DESC LIMIT ? OFFSET ?",
+            (*args, size, (max(1, page) - 1) * size),
+        )
+        return [dict(row) for row in rows], total
+
+    # ---- decisions ----
+
+    def add_decision(self, chat: str, **fields: Any) -> int:
+        """Log a decision and return its ID."""
+        detail = fields.pop("detail", {})
+        with self.lock, self.db:
+            return int(
+                self.db.execute(
+                    "INSERT INTO decisions(chat, ts, source, reply, state, targets,"
+                    " point, reason, output, stats, detail)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        chat,
+                        fields.get("ts") or time.time(),
+                        fields.get("source", "gate"),
+                        int(bool(fields.get("reply"))),
+                        fields.get("state", "done"),
+                        json.dumps(fields.get("targets") or []),
+                        fields.get("point", ""),
+                        fields.get("reason", ""),
+                        fields.get("output", ""),
+                        json.dumps(fields.get("stats") or {}, ensure_ascii=False),
+                        json.dumps(detail, ensure_ascii=False),
+                    ),
+                ).lastrowid
+                or 0
+            )
+
+    def update_decision(
+        self,
+        decision_id: int,
+        *,
+        state: str | None = None,
+        output: str | None = None,
+        stats: dict[str, Any] | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        """Change a logged decision; ``stats`` and ``detail`` are merged."""
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT stats, detail FROM decisions WHERE id=?", (decision_id,)
+            ).fetchone()
+            if row is None:
+                return
+            sets, args = [], []
+            if state is not None:
+                sets.append("state=?")
+                args.append(state)
+            if output is not None:
+                sets.append("output=?")
+                args.append(output)
+            if stats:
+                sets.append("stats=?")
+                args.append(
+                    json.dumps(
+                        {**json.loads(row["stats"]), **stats}, ensure_ascii=False
+                    )
+                )
+            if detail:
+                sets.append("detail=?")
+                args.append(
+                    json.dumps(
+                        {**json.loads(row["detail"]), **detail}, ensure_ascii=False
+                    )
+                )
+            if sets:
+                self.db.execute(
+                    f"UPDATE decisions SET {', '.join(sets)} WHERE id=?",
+                    (*args, decision_id),
+                )
+
+    def decisions(
+        self, chat: str = "", *, kind: str = "", before: int = 0, limit: int = 40
+    ) -> list[dict[str, Any]]:
+        """Logged decisions without their full requests, newest first."""
+        where, args = ["1=1"], []
+        if chat:
+            where.append("chat=?")
+            args.append(chat)
+        if before:
+            where.append("id<?")
+            args.append(before)
+        if kind == "reply":
+            where.append("reply=1")
+        elif kind == "joined":
+            where.append("reply=1 AND source='gate'")
+        elif kind == "quiet":
+            where.append("reply=0 AND state='quiet'")
+        elif kind == "called":
+            where.append("source='called'")
+        elif kind == "problem":
+            where.append("state IN ('error', 'timeout')")
+        rows = self._rows(
+            "SELECT id, chat, ts, source, reply, state, targets, point, reason,"
+            f" output, stats FROM decisions WHERE {' AND '.join(where)}"
+            " ORDER BY id DESC LIMIT ?",
+            (*args, limit),
+        )
+        return [
+            {
+                **dict(row),
+                "targets": json.loads(row["targets"]),
+                "stats": json.loads(row["stats"]),
+            }
+            for row in rows
+        ]
+
+    def decision(self, decision_id: int) -> dict[str, Any] | None:
+        """One decision with the exact requests behind it."""
+        rows = self._rows("SELECT * FROM decisions WHERE id=?", (decision_id,))
+        if not rows:
+            return None
+        row = dict(rows[0])
+        for field in ("targets", "stats", "detail"):
+            row[field] = json.loads(row[field])
+        return row
+
+    def decision_links(self, chat: str, since: float, until: float) -> dict[int, int]:
+        """Which decision looked at, or sent, each message of a time span.
+
+        Args:
+            chat: Chat ID.
+            since: Time of the first message.
+            until: Time of the last message.
+
+        Returns:
+            Decision IDs by message number.
+        """
+        links: dict[int, int] = {}
+        for row in self._rows(
+            "SELECT id, stats FROM decisions WHERE chat=? AND ts>=? AND ts<=? ORDER BY id",
+            (chat, since - 300, until + 300),
+        ):
+            stats = json.loads(row["stats"])
+            for number in [*stats.get("seen", []), *stats.get("sent", [])]:
+                links[number] = row["id"]
+        return links
+
+    def trim_decisions(self, keep_details: int, keep_rows: int) -> None:
+        """Drop old request texts first, then old log rows."""
+        with self.lock, self.db:
+            self.db.execute(
+                "UPDATE decisions SET detail='{}' WHERE detail<>'{}' AND id NOT IN"
+                " (SELECT id FROM decisions WHERE detail<>'{}' ORDER BY id DESC LIMIT ?)",
+                (keep_details,),
+            )
+            self.db.execute(
+                "DELETE FROM decisions WHERE id NOT IN"
+                " (SELECT id FROM decisions ORDER BY id DESC LIMIT ?)",
+                (keep_rows,),
+            )
+
+    def replies_since(self, chat: str, since: float, source: str) -> int:
+        """How many replies of one kind were sent since a timestamp."""
+        return self._rows(
+            "SELECT COUNT(*) FROM decisions WHERE chat=? AND ts>=? AND source=?"
+            " AND state='sent'",
+            (chat, since, source),
+        )[0][0]
+
+    def day_stats(self, chat: str, since: float) -> dict[str, Any]:
+        """Counters for the overview page."""
+        rows = self._rows(
+            "SELECT source, reply, state, stats FROM decisions WHERE chat=? AND ts>=?",
+            (chat, since),
+        )
+        result: dict[str, Any] = {
+            "messages": self._rows(
+                "SELECT COUNT(*) FROM messages WHERE chat=? AND ts>=? AND is_self=0",
+                (chat, since),
+            )[0][0],
+            "called": 0,
+            "joined": 0,
+            "quiet": 0,
+            "problems": 0,
+            "waits": [],
+        }
+        for row in rows:
+            stats = json.loads(row["stats"])
+            if row["state"] == "sent":
+                result["called" if row["source"] == "called" else "joined"] += 1
+                if stats.get("wait"):
+                    result["waits"].append(stats["wait"])
+            elif row["state"] in ("error", "timeout"):
+                result["problems"] += 1
+            elif row["state"] == "quiet":
+                result["quiet"] += 1
+        return result
+
+    def hours(self, chat: str, since: float) -> list[dict[str, int]]:
+        """What happened in each of the 24 hours after a timestamp.
+
+        Args:
+            chat: Chat ID.
+            since: Start of the day.
+
+        Returns:
+            Members' messages, answers to calls and own remarks by hour.
+        """
+        result = [{"messages": 0, "called": 0, "joined": 0} for _ in range(24)]
+        for row in self._rows(
+            "SELECT CAST((ts-?)/3600 AS INTEGER) AS hour, COUNT(*) AS count"
+            " FROM messages WHERE chat=? AND ts>=? AND ts<? AND is_self=0 GROUP BY hour",
+            (since, chat, since, since + 86400),
+        ):
+            result[row["hour"]]["messages"] = row["count"]
+        for row in self._rows(
+            "SELECT CAST((ts-?)/3600 AS INTEGER) AS hour, source='called' AS called,"
+            " COUNT(*) AS count FROM decisions WHERE chat=? AND ts>=? AND ts<?"
+            " AND state='sent' GROUP BY hour, called",
+            (since, chat, since, since + 86400),
+        ):
+            result[row["hour"]]["called" if row["called"] else "joined"] = row["count"]
+        return result
+
+    # ---- token usage ----
+
+    def add_usage(self, day: str, purpose: str, usage: dict[str, int]) -> None:
+        """Add one model call to the day's totals."""
+        key = f"usage:{day}:{purpose}"
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT value FROM meta WHERE key=?", (key,)
+            ).fetchone()
+            total = json.loads(row["value"]) if row else {}
+            for name, value in {"calls": 1, **usage}.items():
+                total[name] = total.get(name, 0) + int(value or 0)
+            self.db.execute(
+                "INSERT INTO meta(key, value) VALUES(?,?)"
+                " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, json.dumps(total)),
+            )
+
+    def usage(self, days: list[str]) -> dict[str, dict[str, dict[str, int]]]:
+        """Token totals by day and purpose."""
+        result: dict[str, dict[str, dict[str, int]]] = {}
+        for day in days:
+            prefix = f"usage:{day}:"
+            for row in self._rows(
+                "SELECT key, value FROM meta WHERE key LIKE ?", (prefix + "%",)
+            ):
+                result.setdefault(day, {})[row["key"][len(prefix) :]] = json.loads(
+                    row["value"]
+                )
+        return result
+
+    # ---- memory ----
+
+    def members(
+        self, chat: str, uids: Iterable[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Members of a chat with what is remembered about them."""
+        sql, args = "SELECT * FROM members WHERE chat=?", [chat]
+        if uids is not None:
+            wanted = sorted(set(uids))
+            if not wanted:
+                return []
+            sql += f" AND uid IN ({','.join('?' * len(wanted))})"
+            args += wanted
+        rows = self._rows(sql + " ORDER BY last_ts DESC", args)
+        owner = self.get_meta(f"owner:{chat}")
+        return [
+            {
+                **dict(row),
+                **{key: json.loads(row[key]) for key in ("names", "aliases", "facts")},
+                "owner": row["uid"] == owner,
+            }
+            for row in rows
+        ]
+
+    def note_role(self, chat: str, uid: str, role: str) -> None:
+        """Keep track of who owns the group; some groups take turns.
+
+        Args:
+            chat: Chat ID.
+            uid: Who sent a message.
+            role: Their role in the group: owner, admin or member; empty when
+                the platform does not say.
+        """
+        known = self.get_meta(f"owner:{chat}") == uid
+        if role and known != (role == "owner"):
+            self.set_meta(f"owner:{chat}", "" if known else uid)
+
+    def update_member(
+        self,
+        chat: str,
+        uid: str,
+        *,
+        call: str | None = None,
+        aliases: list[dict[str, Any]] | None = None,
+        facts: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Change what is known about a member; parts left out stay as they are.
+
+        Args:
+            chat: Chat ID.
+            uid: The member's QQ number.
+            call: The name used for them everywhere.
+            aliases: What else people call them, see ``core.people``.
+            facts: Everything remembered about them.
+        """
+        changes: dict[str, Any] = {}
+        if call is not None:
+            changes["call"] = call
+        if aliases is not None:
+            changes["aliases"] = json.dumps(aliases, ensure_ascii=False)
+        if facts is not None:
+            changes["facts"] = json.dumps(facts, ensure_ascii=False)
+            changes["facts_ts"] = time.time()
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO members(chat, uid, name) VALUES(?,?,?)",
+                (chat, uid, uid),
+            )
+            for column, value in changes.items():
+                self.db.execute(
+                    f"UPDATE members SET {column}=? WHERE chat=? AND uid=?",
+                    (value, chat, uid),
+                )
+
+    def set_diary(self, chat: str, day: str, text: str) -> None:
+        """Write, or with empty text remove, the diary entry of a day."""
+        if not text.strip():
+            self._write("DELETE FROM diary WHERE chat=? AND day=?", (chat, day))
+            return
+        self._write(
+            "INSERT INTO diary(chat, day, text) VALUES(?,?,?)"
+            " ON CONFLICT(chat, day) DO UPDATE SET text=excluded.text",
+            (chat, day, text.strip()),
+        )
+
+    def diary(self, chat: str, limit: int = 30) -> list[dict[str, str]]:
+        """Diary entries, newest first."""
+        return [
+            dict(row)
+            for row in self._rows(
+                "SELECT day, text FROM diary WHERE chat=? ORDER BY day DESC LIMIT ?",
+                (chat, limit),
+            )
+        ]
+
+    # ---- meta ----
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        """Read a small stored value."""
+        rows = self._rows("SELECT value FROM meta WHERE key=?", (key,))
+        return rows[0]["value"] if rows else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        """Write a small stored value."""
+        self._write(
+            "INSERT INTO meta(key, value) VALUES(?,?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )

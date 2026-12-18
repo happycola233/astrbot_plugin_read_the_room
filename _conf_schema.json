@@ -1,0 +1,242 @@
+{
+  "scope": {
+    "type": "object",
+    "description": "在哪用",
+    "items": {
+      "groups": {
+        "type": "list",
+        "description": "接管的群",
+        "default": [],
+        "hint": "填群号。留空就是所有群。"
+      },
+      "private": {
+        "type": "bool",
+        "description": "私聊也接管",
+        "default": true,
+        "hint": "私聊里每句话都会回。私聊和各个群的记录、记忆互相看不到。"
+      },
+      "ignore": {
+        "type": "list",
+        "description": "不理的人",
+        "default": [],
+        "hint": "填 QQ 号。他们的消息只在「消息」页留档，机器人看不到，也不会回。"
+      }
+    }
+  },
+  "name": {
+    "type": "object",
+    "description": "名字",
+    "items": {
+      "names": {
+        "type": "list",
+        "description": "机器人的名字",
+        "default": [],
+        "hint": "填大家平时怎么叫它。消息里出现任何一个就算在叫它，一定会回。第一个会写进聊天记录，代表它自己。留空就用它的群名片和 QQ 昵称。"
+      },
+      "mute_on": {
+        "type": "string",
+        "description": "让它安静的话",
+        "default": "{bot}闭嘴",
+        "hint": "谁说都管用。安静期间它照样看消息，只是不说话。{bot} 会换成机器人的每个名字。"
+      },
+      "mute_off": {
+        "type": "string",
+        "description": "让它恢复的话",
+        "default": "{bot}张嘴"
+      },
+      "mute_minutes": {
+        "type": "int",
+        "description": "安静几分钟",
+        "default": 10,
+        "slider": {"min": 1, "max": 240, "step": 1}
+      }
+    }
+  },
+  "models": {
+    "type": "object",
+    "description": "模型",
+    "hint": "回复用的模型不在这里选，跟着 AstrBot 里这个会话的模型走。下面三个留空也用那个模型，但它们干的是小活，建议单独建一个不带联网工具的模型条目，又快又省。",
+    "items": {
+      "gate": {
+        "type": "string",
+        "description": "判断要不要开口",
+        "default": "",
+        "_special": "select_provider",
+        "hint": "每次冷场时问一次，只看最近几十条消息。"
+      },
+      "vision": {
+        "type": "string",
+        "description": "看图",
+        "default": "",
+        "_special": "select_provider",
+        "hint": "每张图只看一次，写成一句话存下来，以后都用这句话。要选能看图的模型。"
+      },
+      "memory": {
+        "type": "string",
+        "description": "记忆",
+        "default": "",
+        "_special": "select_provider",
+        "hint": "隔一段时间整理一次群友的事。"
+      }
+    }
+  },
+  "talk": {
+    "type": "object",
+    "description": "开口",
+    "hint": "点名、@、引用它的消息一定会回，不受这里影响。这里管的是它自己插话。",
+    "items": {
+      "level": {
+        "type": "int",
+        "description": "话多不多",
+        "default": 3,
+        "slider": {"min": 1, "max": 5, "step": 1},
+        "hint": "1 安静，2 偏少，3 适中，4 活跃，5 话多。"
+      },
+      "quiet_wait": {
+        "type": "int",
+        "description": "冷场几秒再判断",
+        "default": 12,
+        "slider": {"min": 3, "max": 60, "step": 1},
+        "hint": "大家停下来这么久才问一次要不要开口；一直有人说话时，最多攒到这个时间的 4 倍。调大更省、更慢。"
+      },
+      "called_wait": {
+        "type": "int",
+        "description": "被叫后等几秒",
+        "default": 3,
+        "slider": {"min": 0, "max": 15, "step": 1},
+        "hint": "很多人会分几条说完一件事。等他停下来再一起回。"
+      },
+      "redo": {
+        "type": "bool",
+        "description": "对方补充了就重写",
+        "default": true,
+        "hint": "回复还没发出去时，对方又说了话，就丢掉写好的，连新的一起看完再回。每条回复最多重写一次。"
+      }
+    }
+  },
+  "context": {
+    "type": "object",
+    "description": "能看到多少",
+    "items": {
+      "max_messages": {
+        "type": "int",
+        "description": "最多看多少条消息",
+        "default": 300,
+        "slider": {"min": 50, "max": 1000, "step": 50},
+        "hint": "回复时带上最近的这么多条，原样带，不压缩、不总结。100 条大约 4 千 token。"
+      },
+      "max_hours": {
+        "type": "int",
+        "description": "最多看多久以前",
+        "default": 24,
+        "slider": {"min": 1, "max": 168, "step": 1},
+        "hint": "单位是小时。更早的消息要靠它自己搜聊天记录。"
+      },
+      "photos": {
+        "type": "int",
+        "description": "回复时附几张原图",
+        "default": 3,
+        "slider": {"min": 0, "max": 6, "step": 1},
+        "hint": "所有图片都有文字说明。有人发照片来问时，再额外附上原图。表情包不附。"
+      }
+    }
+  },
+  "extras": {
+    "type": "object",
+    "description": "表情",
+    "items": {
+      "stickers": {
+        "type": "int",
+        "description": "表情包频率",
+        "default": 35,
+        "slider": {"min": 0, "max": 100, "step": 5},
+        "hint": "百分比，多大比例的回复会提醒它可以配一张。图从「表情包小偷」的收藏里按意思挑。填 0 就不发。"
+      },
+      "limit_faces": {
+        "type": "bool",
+        "description": "小黄脸不连着用",
+        "default": true,
+        "hint": "一条回复最多一个 QQ 表情；上一条带了，这一条就不带。"
+      }
+    }
+  },
+  "memory": {
+    "type": "object",
+    "description": "记忆",
+    "items": {
+      "enabled": {
+        "type": "bool",
+        "description": "记住群友的事",
+        "default": true,
+        "hint": "从全部聊天里记，不只是它回过的。按 QQ 号记，改名也认得。在场的人才会带上。"
+      },
+      "every": {
+        "type": "int",
+        "description": "每多少条消息整理一次",
+        "default": 100,
+        "slider": {"min": 30, "max": 500, "step": 10}
+      }
+    }
+  },
+  "prompts": {
+    "type": "object",
+    "description": "提示词",
+    "hint": "留空就用内置的写法。建议在插件自己的页面里改：「提示词」那一页能看到内置的原文，也能随时恢复。{bot} 会换成机器人的名字。",
+    "items": {
+      "reading": {
+        "type": "text",
+        "description": "怎么看聊天记录",
+        "default": "",
+        "hint": "教它读懂记录的格式，分清谁说了什么。"
+      },
+      "jokes": {
+        "type": "text",
+        "description": "分清玩笑和认真",
+        "default": "",
+        "hint": "什么当玩笑接，什么要认真对待。"
+      },
+      "joining": {
+        "type": "text",
+        "description": "自己插话时的要求",
+        "default": "",
+        "hint": "没人叫它、它自己想说话时才带上。"
+      },
+      "brief": {
+        "type": "text",
+        "description": "一句话性格",
+        "default": "",
+        "hint": "只给判断模型看，帮它想象机器人会不会开口。不改就用人格的开头。"
+      },
+      "speak": {
+        "type": "text",
+        "description": "该开口的情况",
+        "default": "",
+        "hint": "一行一条，重要的放上面。「话多不多」决定用到第几行：话多时全用，越安静用得越少。"
+      },
+      "quiet": {
+        "type": "text",
+        "description": "不该开口的情况",
+        "default": "",
+        "hint": "一行一条。想让它少在某种场合插话，就在这里加一行。"
+      },
+      "sticker": {
+        "type": "text",
+        "description": "表情包怎么写成文字",
+        "default": "",
+        "hint": "每张表情包只看一次，写成一句话，以后都用这句话。"
+      },
+      "photo": {
+        "type": "text",
+        "description": "图片怎么写成文字",
+        "default": "",
+        "hint": "照片、截图这类图片也只看一次。"
+      },
+      "memory": {
+        "type": "text",
+        "description": "记什么，不记什么",
+        "default": "",
+        "hint": "整理群友记忆时的要求。"
+      }
+    }
+  }
+}

@@ -1,0 +1,321 @@
+"""Build the reply request and take the model's answer apart."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Container
+from dataclasses import dataclass
+
+from . import prompts
+from .faces import FACE_NAMES
+from .models import Decision, Message, Reply
+from .render import Log, day_label, local_time
+
+SILENT_PATTERN = re.compile(r"[\[【]\s*不回\s*[\]】]")
+STICKER_PATTERN = re.compile(
+    r"\s*[\[【]\s*表情包\s*[:：]\s*([^\[\]【】\n]{1,60})[\]】]\s*"
+)
+SPLIT = "[分段]"
+SPLIT_PATTERN = re.compile(r"\s*[\[【]\s*分段\s*[\]】]\s*")
+QUOTE_PATTERN = re.compile(
+    r"[\[【]\s*(?:(?:回复?|引用)[^\[\]【】\n#]{0,24})?#\s*(\d+)\s*[\]】]\s*"
+)
+# The same marker when the model forgets the brackets: "#12 在呢".
+BARE_QUOTE_PATTERN = re.compile(
+    r"(?:回复[^\n#：:]{0,24})?#(\d+)(?![0-9A-Za-z])\s*[：:]?\s*"
+)
+# A message number in the middle of a sentence; nobody else can see those.
+NUMBER_PATTERN = re.compile(r"(?<![0-9A-Za-z/.=&?-])[ \t]*#(\d+)(?![0-9A-Za-z])[ \t]*")
+# Some models turn the mention into a Markdown link: [@name](mention).
+AT_PATTERN = re.compile(
+    r"[\[【]\s*@\s*([^\[\]【】\n]{1,40}?)\s*[\]】](?:\([^()\n]{0,40}\))?"
+)
+# Things the model copies from the look of the log.
+LOG_HEAD_PATTERN = re.compile(
+    r"^\s*(?:#\d+\s+)?(?:\d{1,2}:\d{2}\s+)?[^\s：:\n]{1,24}\(你\)\s*(?:回复\s*#?\d*)?\s*[：:]\s*",
+    re.M,
+)
+LOG_NOTE_PATTERN = re.compile(
+    r"[\[【](?:图片|语音|视频|表情包|分享|文件)(?:[:：][^\[\]【】]*)?[\]】]"
+)
+# A small QQ face, written the way QQ 消息增强 understands it.
+FACE_PATTERN = re.compile(
+    r"(?<![/:])/("
+    + "|".join(sorted(map(re.escape, set(FACE_NAMES.values())), key=len, reverse=True))
+    + r")(?!\w)"
+)
+# A stray tag on a line of its own. Inside a sentence or in code it is meant.
+LINE_BREAK_PATTERN = re.compile(r"\n[ \t]*</br>[ \t]*(?=\n|$|[\[【])")
+URL_PATTERN = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+# Blank lines in a short chat reply mean separate messages.
+SHORT_REPLY_CHARS = 200
+
+
+@dataclass(slots=True)
+class Features:
+    """What the bot can do in its replies besides plain text."""
+
+    split: bool = True
+    at: bool = True
+    sticker: bool = True
+
+
+def writing_format(features: Features) -> str:
+    """The markers a reply may use, depending on what is installed."""
+    lines = [prompts.WRITING_HEAD, prompts.WRITING_QUOTE]
+    if features.split:
+        lines.insert(1, prompts.WRITING_SPLIT)
+    if features.at:
+        lines.append(prompts.WRITING_AT)
+    if features.sticker:
+        lines.append(prompts.WRITING_STICKER)
+    return "\n".join(lines)
+
+
+def writing_rules(bot: str, features: Features, texts: prompts.Texts) -> str:
+    """How to read the log and how to write, for the system prompt."""
+    return "\n\n".join(
+        [
+            f"{prompts.READING_HEAD}\n{prompts.own(texts, 'reading', bot)}",
+            f"{prompts.JOKES_HEAD}\n{prompts.own(texts, 'jokes', bot)}",
+            writing_format(features),
+        ]
+    )
+
+
+def now_text(
+    log: Log,
+    decision: Decision,
+    targets: list[Message],
+    quoted: dict[str, Message],
+    *,
+    now: float,
+    newer: list[Message],
+    image_numbers: list[int],
+    joining: str,
+    hint: str = "",
+    added: bool = False,
+) -> str:
+    """The last user message: who is being answered, right now.
+
+    Args:
+        log: Renders the messages.
+        decision: Why the bot speaks.
+        targets: The messages being answered, oldest first.
+        quoted: Quoted messages by platform ID.
+        now: Current time.
+        newer: The messages after the last target.
+        image_numbers: Messages whose pictures are attached to the request.
+        joining: What to mind when nobody asked the bot.
+        hint: A last reminder about the answer, such as its length.
+        added: Whether the person added something while a first answer was
+            being written.
+
+    Returns:
+        The instruction.
+    """
+    speakers = list(dict.fromkeys(log.speaker(target) for target in targets))
+    notes = []
+    if image_numbers:
+        notes.append(
+            prompts.NOTE_IMAGES.format(
+                numbers="、".join(f"#{number}" for number in image_numbers)
+            )
+        )
+    if len(speakers) > 1:
+        notes.append(prompts.NOTE_SEVERAL)
+    elif added:
+        notes.append(prompts.NOTE_ADDED)
+    if newer:
+        notes.append(prompts.NOTE_NEWER.format(count=len(newer), last=newer[-1].no))
+    moment = local_time(now)
+    template = prompts.NOW_CALLED if decision.source == "called" else prompts.NOW_JOINED
+    text = template.format(
+        time=f"{day_label(now)} {moment:%H:%M}",
+        people="、".join(speakers),
+        pronoun="他们" if len(speakers) > 1 else "他",
+        targets="\n".join(
+            log.line(target, quoted.get(target.reply_to), shown=set(), limit=4000)
+            for target in targets
+        ),
+        notes="\n".join(notes),
+        point=decision.point,
+        silent=prompts.SILENT_MARK,
+        joining=joining,
+        hint=hint,
+    )
+    return re.sub(r"\n{2,}", "\n", text)
+
+
+def parse_reply(
+    text: str,
+    *,
+    bot: str,
+    names: dict[str, str],
+    features: Features,
+    numbers: Container[int] = (),
+) -> Reply:
+    """Clean up the model's answer and pull out its markers.
+
+    ``[分段]`` and leading ``[#n]`` markers stay in the text; everything the
+    model only copied from the log's formatting is removed.
+
+    Args:
+        text: The model's answer.
+        bot: The bot's name.
+        names: QQ number by displayed nickname, for @ mentions.
+        features: What the platform side can send.
+        numbers: Numbers of the messages the model saw.
+
+    Returns:
+        The cleaned reply.
+    """
+    text = (text or "").strip()
+    if SILENT_PATTERN.search(text):
+        rest = SILENT_PATTERN.sub("", text)
+        if len(re.sub(r"[\W_]+", "", rest)) < 4 or SILENT_PATTERN.match(text):
+            return Reply(silent=True)
+        text = rest
+    text = LINE_BREAK_PATTERN.sub("", text)
+    text = LOG_HEAD_PATTERN.sub("", text)
+    text = re.sub(rf"^\s*{re.escape(bot)}\s*[：:]\s*", "", text)
+
+    stickers = [match.group(1).strip() for match in STICKER_PATTERN.finditer(text)]
+    text = STICKER_PATTERN.sub(" ", text)
+    text = LOG_NOTE_PATTERN.sub("", text)
+
+    def mention(match: re.Match) -> str:
+        name = match.group(1)
+        uid = names.get(name) or (name if name.isdigit() else "")
+        if not uid:
+            # Nicknames are often shortened; accept the only one that fits.
+            fits = {number for label, number in names.items() if name in label}
+            uid = fits.pop() if len(fits) == 1 else ""
+        if uid and features.at:
+            return f"[@{uid}]"
+        return f"@{name} " if not name.isdigit() else ""
+
+    text = AT_PATTERN.sub(mention, text)
+    if features.at:
+        # Models also write "@名字" the way it looks in the log.
+        for label in sorted(names, key=len, reverse=True):
+            if f"@{label}" in text:
+                text = re.sub(
+                    rf"(?<![\w\[])@{re.escape(label)}(?!\w)", f"[@{names[label]}]", text
+                )
+    text = SPLIT_PATTERN.sub(SPLIT, text)
+    if len(text) <= SHORT_REPLY_CHARS:
+        text = re.sub(r"\s*\n\s*\n\s*", SPLIT, text)
+    if not features.split:
+        text = text.replace(SPLIT, "\n")
+    pieces = []
+    for piece in text.split(SPLIT):
+        piece, quoted = piece.strip(), ""
+        while lead := QUOTE_PATTERN.match(piece) or BARE_QUOTE_PATTERN.match(piece):
+            if lead.re is BARE_QUOTE_PATTERN and int(lead.group(1)) not in numbers:
+                break
+            quoted, piece = lead.group(1), piece[lead.end() :]
+        body = QUOTE_PATTERN.sub("", piece)
+        body = NUMBER_PATTERN.sub(
+            lambda match: "前面" if int(match.group(1)) in numbers else match.group(0),
+            body,
+        ).strip()
+        if body:
+            pieces.append(f"[#{quoted}]{body}" if quoted else body)
+    return Reply(
+        text=SPLIT.join(pieces),
+        sticker=stickers[0] if stickers and features.sticker else "",
+    )
+
+
+def find_faces(text: str) -> list[re.Match]:
+    """QQ faces in a text, leaving out slashes inside links."""
+    links = [match.span() for match in URL_PATTERN.finditer(text)]
+    return [
+        match
+        for match in FACE_PATTERN.finditer(text)
+        if not any(start <= match.start() < end for start, end in links)
+    ]
+
+
+def limit_faces(text: str, previous: str) -> str:
+    """Keep small QQ faces from ending up in every message.
+
+    At most one face per reply, and none right after a message that had one,
+    unless the reply is nothing but the face. Models do not keep to such a
+    rule when it is only written in the prompt.
+
+    Args:
+        text: The reply.
+        previous: The bot's previous message.
+
+    Returns:
+        The reply with surplus faces removed.
+    """
+    found = find_faces(text)
+    if not found:
+        return text
+    if not re.sub(r"[\W_]+", "", FACE_PATTERN.sub("", text).replace(SPLIT, "")):
+        return found[0].group()
+    keep = None if find_faces(previous) else found[0]
+    result, cursor = [], 0
+    for match in found:
+        result.append(text[cursor : match.start()])
+        if match is keep:
+            result.append(match.group())
+        cursor = match.end()
+    result.append(text[cursor:])
+    # A removed face may leave the punctuation that separated it.
+    pieces = [
+        re.sub(r"^[，,。、 ]+", "", piece).strip()
+        for piece in "".join(result).split(SPLIT)
+    ]
+    return SPLIT.join(piece for piece in pieces if piece)
+
+
+def split_quotes(
+    text: str, find: Callable[[int], str], default: str = "", plain: str = ""
+) -> list[tuple[str, str]]:
+    """Resolve the quote marker of every part of a reply.
+
+    Args:
+        text: Reply text with ``[分段]`` and ``[#n]`` markers.
+        find: Platform message ID for a running number, or an empty string.
+        default: Message ID quoted by the first part when it has no marker.
+        plain: Message ID that needs no quote because it is obvious which
+            message is being answered.
+
+    Returns:
+        (quoted message ID or empty, part text) for every part.
+    """
+    result = []
+    previous = ""
+    for index, piece in enumerate(text.split(SPLIT)):
+        lead = QUOTE_PATTERN.match(piece)
+        mid = find(int(lead.group(1))) if lead else ""
+        if mid and mid == plain:
+            mid = ""
+        if not mid and index == 0:
+            mid = default
+        # Quoting the same message twice in a row looks odd.
+        result.append(("" if mid == previous else mid, QUOTE_PATTERN.sub("", piece)))
+        previous = mid or previous
+    return result
+
+
+def drop_parts(text: str, numbers: set[int]) -> str:
+    """Leave out the parts of a reply that answer certain messages.
+
+    Args:
+        text: Reply text with ``[分段]`` and ``[#n]`` markers.
+        numbers: Numbers of messages nobody should answer any more.
+
+    Returns:
+        The remaining parts.
+    """
+    kept = []
+    for piece in text.split(SPLIT):
+        lead = QUOTE_PATTERN.match(piece)
+        if lead is None or int(lead.group(1)) not in numbers:
+            kept.append(piece)
+    return SPLIT.join(kept)

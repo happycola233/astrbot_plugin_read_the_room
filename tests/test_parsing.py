@@ -1,0 +1,196 @@
+"""Answers of the small models, QQ's message segments and stored settings."""
+
+import json
+
+import pytest
+from astrbot_plugin_read_the_room.core import memory
+from astrbot_plugin_read_the_room.core.context import load_view
+from astrbot_plugin_read_the_room.core.gate import is_trivial, parse_gate
+from astrbot_plugin_read_the_room.core.records import lookups
+from astrbot_plugin_read_the_room.core.segments import parse_segments
+from astrbot_plugin_read_the_room.core.settings import SCHEMA, Settings
+from astrbot_plugin_read_the_room.core.vision import clean_caption, parse_vision
+
+from .helpers import CHAT, LI, WANG, chat_with, message
+
+
+def test_gate_answer_must_point_at_a_new_message():
+    answer = parse_gate('{"reply": true, "to": ["#7", 3], "point": "笑他"}', {7, 8})
+    assert answer.reply and answer.to == [7]
+    for text in (
+        '{"reply": true, "to": [3]}',
+        '{"reply": true}',
+        '{"reply": "false", "to": [7]}',
+        "我觉得可以回",
+        '{"reply": true, "to": [7]',
+        "",
+    ):
+        assert not parse_gate(text, {7, 8}).reply, text
+
+
+def test_gate_answer_after_thinking_aloud_is_the_last_one():
+    text = '先看 {"reply": true, "to": [7]}，不对。\n```json\n{"reply": false, "reason": "说过了"}\n```'
+    answer = parse_gate(text, {7})
+    assert not answer.reply and answer.reason == "说过了"
+
+
+def test_trivial_messages_do_not_cost_a_request():
+    picture = {"t": "image", "key": "k", "sticker": True}
+    assert is_trivial(
+        [message(WANG, "？"), message(LI, "哈哈哈哈"), message(LI, parts=[picture])]
+    )
+    assert not is_trivial([message(WANG, "？"), message(LI, "考过了")])
+    assert not is_trivial([message(WANG, parts=[{"t": "voice", "text": ""}])])
+
+
+def learn(store, answer, meanwhile=None, source=(1, 2)):
+    """One round of remembering with a made-up answer of the model."""
+    view = load_view(store, CHAT, "云朵", limit=99)
+    asked = memory.memory_prompt(store, CHAT, view, "云朵", day="2026-03-02")
+    if meanwhile:
+        meanwhile()
+    learned = memory.parse_memory("好的：\n" + json.dumps(answer, ensure_ascii=False))
+    memory.apply_memory(store, CHAT, view, asked, learned, ["云朵"], source)
+    return {
+        member["uid"]: [fact["text"] for fact in member["facts"]]
+        for member in store.members(CHAT)
+    }
+
+
+def knowing(*facts):
+    """A chat where some facts about 青柠 are stored, the first one pinned."""
+    store = chat_with(message(WANG, "早"), message(LI, "青柠早"))
+    stored = [{"text": text, "pinned": not n} for n, text in enumerate(facts)]
+    store.update_member(CHAT, WANG, facts=stored)
+    return store
+
+
+def test_memory_changes_only_what_the_model_names():
+    store = knowing("生日 3 月 3 日", "在读大三", "养猫", "会修车")
+    answer = {"new": {f"QQ {WANG}": ["会修车", "考上研了"]}}
+    answer["fix"] = {WANG: {"1": "在读大四", "2": "", "9": "没有这条", "x": "乱写"}}
+    assert learn(store, answer)[WANG] == [
+        "生日 3 月 3 日",
+        "在读大四",
+        "会修车",
+        "考上研了",
+    ]
+
+
+def test_reworded_facts_keep_where_they_were_first_heard():
+    store = knowing("生日 3 月 3 日")
+    learn(store, {"new": {WANG: ["在读大三"]}}, source=(1, 2))
+    learn(store, {"fix": {WANG: {"1": "在读大四"}}}, source=(3, 4))
+    learn(store, {"fix": {WANG: {"1": "考上研了"}}}, source=(5, 6))
+    fact = store.members(CHAT, [WANG])[0]["facts"][-1]
+    assert (fact["text"], fact["from"], fact["first"]) == ("考上研了", [5, 6], [1, 2])
+
+
+def test_memory_edited_by_hand_meanwhile_is_not_mixed_up():
+    store = knowing("生日 3 月 3 日", "在读大三", "养猫")
+
+    def edit():
+        store.update_member(CHAT, WANG, facts=[{"text": "养猫"}, {"text": "爱钓鱼"}])
+
+    # Number 1 was 在读大三 when the model was asked, and is gone now.
+    assert learn(store, {"fix": {WANG: {"1": ""}}}, edit)[WANG] == ["养猫", "爱钓鱼"]
+
+
+def test_memory_neither_grows_without_end_nor_is_wiped_at_once():
+    store = knowing("固定的", *(f"事{n}" for n in range(memory.MAX_FACTS - 1)))
+    facts = learn(store, {"new": {WANG: ["新事甲", "新事乙"]}})[WANG]
+    # The pinned one is extra, or pinning many would leave nothing to learn.
+    assert len(facts) == memory.MAX_FACTS + 1
+    assert facts[:2] == ["固定的", "事1"] and facts[-2:] == ["新事甲", "新事乙"]
+    everything = {str(n): "" for n in range(1, memory.MAX_FACTS + 1)}
+    left = learn(store, {"fix": {WANG: everything}})[WANG]
+    assert len(left) == memory.MAX_FACTS + 1 - memory.MAX_DROPS
+
+
+def test_memory_ignores_invented_people_and_reports_broken_answers():
+    store = chat_with(message(WANG, "早"))
+    answer = {"new": {"99999": ["编出来的人"], LI: "不是列表"}, "diary": "有人说早"}
+    assert learn(store, answer) == {WANG: []}
+    for broken in ("这次没什么可记的", '{"new": {"10001": ["写到一半'):
+        with pytest.raises(ValueError):
+            memory.parse_memory(broken)
+
+
+def test_stickers_photos_and_unknown_segments():
+    parts, quoted = parse_segments(
+        [
+            {"type": "reply", "data": {"id": 5}},
+            {"type": "image", "data": {"sub_type": 1, "url": "u"}},
+            {"type": "image", "data": {"sub_type": 0, "url": "u"}},
+            {"type": "mface", "data": {"summary": "[贴贴]"}},
+            {"type": "dice", "data": {}},
+            {"type": "brand_new", "data": None},
+            "garbage",
+        ]
+    )
+    assert quoted == "5"
+    assert [part.get("sticker") for part in parts[:3]] == [True, False, True]
+    assert parts[2]["hint"] == "贴贴"
+    assert [part["text"] for part in parts[3:]] == ["[骰子]", "[brand_new]"]
+
+
+def test_share_cards_do_not_need_to_be_well_formed():
+    card = {
+        "prompt": "[分享]标题",
+        "meta": {"x": {"title": "标题", "jumpUrl": "b23.tv/a?from=1"}},
+    }
+    for data, text in (
+        (json.dumps(card, ensure_ascii=False), "[分享]标题 https://b23.tv/a"),
+        ("{broken", ""),
+        (json.dumps({"meta": ["list"]}), ""),
+        ("[1]", ""),
+    ):
+        assert (
+            parse_segments([{"type": "json", "data": {"data": data}}])[0][0]["text"]
+            == text
+        )
+
+
+def test_captions_cannot_end_their_marker_early():
+    caption = clean_caption("**描述：**[截图] 写着「好」\n第二行")
+    assert "[" not in caption and "]" not in caption and "\n" not in caption
+    assert "写着「好」 第二行" in caption
+
+
+def test_the_model_sorts_stickers_that_qq_calls_pictures():
+    assert parse_vision("表情包\n无语（猫翻白眼）", False) == (True, "无语（猫翻白眼）")
+    assert parse_vision("图片\n照片：湖边", False) == (False, "照片：湖边")
+    assert parse_vision("无语（猫翻白眼）", True) == (True, "无语（猫翻白眼）")
+
+
+def test_searches_are_noticed_for_every_provider():
+    for raw in (
+        {"output": [{"type": "web_search_call", "action": {"query": "天气"}}]},
+        {"content": [{"type": "server_tool_use", "input": {"query": "天气"}}]},
+        {"candidates": [{"grounding_metadata": {"web_search_queries": ["天气"]}}]},
+    ):
+        assert lookups(raw) == ["搜了「天气」"]
+    assert lookups(None) == lookups(object()) == []
+
+
+def test_phrases_work_with_every_name_of_the_bot():
+    settings = Settings.read({"name": {"names": ["云朵", "朵朵"]}})
+    assert settings.heard(settings.mute_on, "朵朵闭嘴！")
+    assert not settings.heard(settings.mute_on, "{bot}闭嘴")
+    assert not settings.heard("", "朵朵")
+    assert Settings.read({}).heard("{bot}闭嘴", "机器人闭嘴")
+
+
+def test_broken_settings_fall_back_instead_of_crashing():
+    settings = Settings.read(
+        {
+            "talk": {"level": "很多"},
+            "scope": {"groups": "123"},
+            "context": {"messages": 10**9},
+            "x": 1,
+        }
+    )
+    assert settings.level == 3 and settings.groups == []
+    for group in SCHEMA.values():
+        for key, item in group["items"].items():
+            assert "default" in item and "description" in item, key

@@ -1,0 +1,761 @@
+"""Web API behind the plugin's page."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import time
+from datetime import datetime, timedelta
+from functools import wraps
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from astrbot.api import logger
+from astrbot.api.star import Context
+from astrbot.api.web import error_response, json_response, request
+from PIL import Image
+
+from .core import memory, prompts
+from .core.context import View, diary_text, gate_prompt, make_view, reply_prompt
+from .core.models import Decision, Message
+from .core.people import ALIAS_LENGTH, MAX_ALIASES, all_names, clean_name, other_names
+from .core.render import HISTORY_CHARS, day_key, zone
+from .core.reply import writing_format
+from .core.settings import MAX_TEXT, SCHEMA, Settings, clean_config, clean_value
+from .core.vision import vision_prompt
+
+if TYPE_CHECKING:
+    from .main import ReadTheRoom
+
+THUMB_SIDE = 220
+PAGE_MESSAGES = 80
+# A round of remembering reads at most this many messages.
+MAX_RANGE = 300
+MAX_VERSIONS = 10
+MAX_DIARY = 3000
+COMPANIONS = (
+    ("astrbot_plugin_qq_message_plus", "QQ 消息增强", "把分段和小黄脸变成真的 QQ 消息"),
+    ("astrbot_plugin_stealer", "表情包小偷", "提供表情包"),
+    ("astrbot_plugin_claude_tool_record", "Claude 工具记录", "记下 Claude 搜过什么"),
+    ("astrbot_plugin_expression_learner", "表达学习", "学群友的说话方式"),
+)
+# Plugins that do the same job.
+TWICE = "它也会决定要不要回，一起开着会回两遍"
+RIVALS = (
+    ("astrbot_plugin_angel_heart", "天使之心", TWICE),
+    ("astrbot_plugin_group_chat_plus", "chat_plus", TWICE),
+    ("spectrecore", "SpectreCore", TWICE),
+    ("astrbot_plugin_Heartflow", "心流主动回复", TWICE),
+    ("astrbot_plugin_group_chat", "astrbot_plugin_group_chat", TWICE),
+    ("astrbot_plugin_angel_memory", "天使之魂", "它也会记群友的事，两份记忆会混在一起"),
+)
+
+
+def guarded(handler: Any) -> Any:
+    """Turn unexpected errors into a readable answer."""
+
+    @wraps(handler)
+    async def wrapper(self: Panel) -> Any:
+        try:
+            return await handler(self)
+        except Exception as error:
+            logger.error(f"Page request failed: {error}", exc_info=True)
+            return error_response(f"出错了：{error}")
+
+    return wrapper
+
+
+def effort_of(config: dict[str, Any]) -> str:
+    """The thinking effort set in a model entry, wherever its provider keeps it."""
+    extra = config.get("custom_extra_body") or {}
+    for value in (
+        (extra.get("output_config") or {}).get("effort"),
+        (config.get("anth_thinking_config") or {}).get("effort"),
+        (extra.get("reasoning") or {}).get("effort"),
+        extra.get("reasoning_effort"),
+    ):
+        if value:
+            return str(value)
+    return ""
+
+
+class Panel:
+    """Serves the page; all work happens in the plugin and its store.
+
+    Args:
+        plugin: The running plugin.
+        context: AstrBot's plugin context.
+        name: The plugin's name, the prefix of every route.
+    """
+
+    def __init__(self, plugin: ReadTheRoom, context: Context, name: str):
+        self.plugin = plugin
+        self.store = plugin.store
+        for path, handler, method, description in (
+            ("overview", self.overview, "GET", "总览"),
+            ("decisions", self.decisions, "GET", "决策记录"),
+            ("decision", self.decision, "GET", "一次决策的完整请求"),
+            ("messages", self.messages, "GET", "全部消息"),
+            ("members", self.members, "GET", "群友的称呼和记忆"),
+            ("member", self.save_member, "POST", "改群友的称呼和记忆"),
+            ("diary", self.save_diary, "POST", "改日记"),
+            ("learn", self.learn, "POST", "立即整理记忆"),
+            ("learning", self.learning, "GET", "上次整理记忆的完整请求"),
+            ("images", self.images, "GET", "图片描述"),
+            ("image", self.save_image, "POST", "改图片描述"),
+            ("thumb", self.thumb, "GET", "图片大图"),
+            ("settings", self.settings, "GET", "设置、提示词和人格"),
+            ("save_settings", self.save_settings, "POST", "保存设置和提示词"),
+            ("save_persona", self.save_persona, "POST", "改人格"),
+            ("preview", self.preview, "POST", "完整提示词预览"),
+            ("mute", self.mute, "POST", "让它安静或恢复"),
+            ("forget", self.forget, "POST", "之前的聊天不再给模型看"),
+        ):
+            context.register_web_api(f"/{name}/{path}", handler, [method], description)
+
+    # ---- helpers ----
+
+    @staticmethod
+    def _text(key: str) -> str:
+        return str(request.query.get(key, "") or "").strip()
+
+    @staticmethod
+    def _number(key: str, default: int = 0) -> int:
+        return request.query.get(key, default, type=int) or default
+
+    def _chat_name(self, chat: str) -> str:
+        return self.store.get_meta(f"name:{chat}")
+
+    # ---- overview ----
+
+    @guarded
+    async def overview(self) -> Any:
+        """Chats, today's numbers and anything that needs attention."""
+        chats = []
+        now = time.time()
+        today = datetime.now(zone()).replace(hour=0, minute=0, second=0, microsecond=0)
+        for row in self.store.chats():
+            chat = row["chat"]
+            if not self.plugin.in_scope(chat):
+                continue
+            stats = self.store.day_stats(chat, today.timestamp())
+            waits = sorted(stats.pop("waits"))
+            loop = self.plugin.loops.get(chat)
+            muted = self.plugin.muted_until(chat)
+            chats.append(
+                {
+                    **row,
+                    "name": self._chat_name(chat),
+                    "group": ":GroupMessage:" in chat,
+                    "state": loop.state if loop is not None else "idle",
+                    "muted": max(0, round(muted - now)),
+                    "model": self._model("", chat),
+                    "hours": self.store.hours(chat, today.timestamp()),
+                    "today": {
+                        **stats,
+                        "wait": waits[len(waits) // 2] if waits else None,
+                    },
+                }
+            )
+        days = [day_key(now - offset * 86400) for offset in range(7)]
+        return json_response(
+            {
+                "chats": chats,
+                "usage": self.store.usage(days),
+                "days": days[::-1],
+                "models": self._models(),
+                "companions": [
+                    {
+                        "name": label,
+                        "what": what,
+                        "active": self.plugin._star(key) is not None,
+                    }
+                    for key, label, what in COMPANIONS
+                ],
+                "problems": self._problems(),
+            }
+        )
+
+    def _model(self, configured: str, chat: str = "") -> dict[str, Any]:
+        """The model entry in use and what its settings say about it."""
+        try:
+            name = self.plugin.provider_id(configured, chat)
+        except RuntimeError:
+            name = ""
+        provider = self.plugin.context.get_provider_by_id(name) if name else None
+        config = provider.provider_config if provider is not None else {}
+        return {
+            "id": name,
+            "found": provider is not None,
+            "shared": not configured,
+            "effort": effort_of(config),
+            "tools": bool((config.get("custom_extra_body") or {}).get("tools")),
+        }
+
+    def _models(self) -> list[dict[str, Any]]:
+        settings = self.plugin.settings
+        return [
+            {"for": label, **self._model(used)}
+            for label, used in (
+                ("判断", settings.gate_model),
+                ("看图", settings.vision_model),
+                ("记忆", settings.memory_model),
+            )
+        ]
+
+    def _problems(self) -> list[str]:
+        """Things the user should know, in plain words."""
+        problems = [
+            f"「{label}」还开着。{why}，请把它停用。"
+            for key, label, why in RIVALS
+            if self.plugin._star(key) is not None
+        ]
+        for model in self._models():
+            if not model["found"]:
+                problems.append(
+                    f"找不到「{model['for']}」用的模型：{model['id'] or '没有配置'}。"
+                )
+                continue
+            heavy = ["带着联网工具"] if model["tools"] else []
+            if model["effort"] in ("high", "xhigh", "max"):
+                heavy.append(f"思考强度是 {model['effort']}")
+            if heavy:
+                problems.append(
+                    f"「{model['for']}」用的模型条目{'，'.join(heavy)}，又慢又费。"
+                    "建议在模型提供商里另建一个不带这些的条目给它用。"
+                )
+        return problems
+
+    # ---- decisions ----
+
+    @guarded
+    async def decisions(self) -> Any:
+        """A page of the decision log."""
+        rows = self.store.decisions(
+            self._text("chat"), kind=self._text("kind"), before=self._number("before")
+        )
+        for row in rows:
+            row["messages"] = self._targets(row, limit=160)
+        return json_response({"items": rows})
+
+    def _targets(
+        self, row: dict[str, Any], limit: int = HISTORY_CHARS
+    ) -> list[dict[str, Any]]:
+        """The messages a decision was about, as readable text."""
+        found = [self.store.by_no(row["chat"], number) for number in row["targets"]]
+        known = [message for message in found if message is not None]
+        bot = self.plugin.settings_of(row["chat"]).bot
+        view = make_view(self.store, row["chat"], bot, known)
+        return [
+            {
+                "no": message.no,
+                "name": view.log.speaker(message),
+                "text": view.log.body(message, limit=limit),
+            }
+            for message in known
+        ]
+
+    @guarded
+    async def decision(self) -> Any:
+        """One decision with the exact requests."""
+        row = self.store.decision(self._number("id"))
+        if row is None:
+            return error_response("这条记录已经清理掉了", status_code=404)
+        row["messages"] = self._targets(row)
+        return json_response(row)
+
+    # ---- messages ----
+
+    @guarded
+    async def messages(self) -> Any:
+        """Every stored message, also withdrawn ones and ignored people's."""
+        chat, page = self._text("chat"), self._number("page", 1)
+        words, uid, kind = (
+            self._text("q").split()[:5],
+            self._text("uid"),
+            self._text("kind"),
+        )
+        since = until = 0.0
+        if day := self._text("day"):
+            start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=zone())
+            since, until = start.timestamp(), (start + timedelta(days=1)).timestamp()
+        total = None
+        if words or uid or kind or day:
+            found, total = self.store.search(
+                chat,
+                words,
+                uid=uid,
+                kind=kind,
+                since=since,
+                until=until,
+                limit=PAGE_MESSAGES,
+                page=page,
+                everything=True,
+            )
+        elif last := self._number("to"):
+            found = self.store.numbered(chat, self._number("from"), last, MAX_RANGE)
+        else:
+            found = self.store.window(
+                chat,
+                limit=PAGE_MESSAGES,
+                before_id=self._number("before"),
+                everything=True,
+            )
+        bot = self.plugin.settings_of(chat).bot
+        view = make_view(self.store, chat, bot, found)
+        answer = {
+            "items": self._lines(chat, view),
+            "start": self.plugin.start_of(chat),
+            "total": total,
+            "more": len(found) == PAGE_MESSAGES and not self._number("to"),
+        }
+        if page == 1 and not self._number("before"):
+            calls = {member["uid"]: member["call"] for member in view.members}
+            answer["people"] = [
+                {
+                    "uid": row["uid"],
+                    "name": calls.get(row["uid"]) or clean_name(row["name"]),
+                    "messages": row["messages"],
+                }
+                for row in self.store.speakers(chat)
+            ]
+        return json_response(answer)
+
+    def _lines(self, chat: str, view: View) -> list[dict[str, Any]]:
+        """Messages as the page shows them."""
+        if not view.messages:
+            return []
+        names = {
+            member["uid"]: member["call"] or clean_name(member["name"])
+            for member in view.members
+        }
+        links = self.store.decision_links(
+            chat, view.messages[0].ts, view.messages[-1].ts
+        )
+
+        def line(message: Message, limit: int = HISTORY_CHARS) -> dict[str, Any]:
+            return {
+                "no": message.no,
+                "name": view.log.speaker(message),
+                "text": view.log.body(message, limit=limit),
+                "recalled": message.recalled,
+            }
+
+        return [
+            {
+                **line(message),
+                "id": message.id,
+                "ts": message.ts,
+                "uid": message.uid,
+                "nick": message.name,
+                "self": message.is_self,
+                "hidden": message.hidden,
+                "recalled_by": names.get(message.recalled_by, message.recalled_by),
+                "note": message.note,
+                "decision": links.get(message.no, 0),
+                "quote": line(view.quoted[message.reply_to], 60)
+                if message.reply_to in view.quoted
+                else None,
+                "images": [part.get("key") or "" for part in message.images()],
+            }
+            for message in view.messages
+        ]
+
+    @guarded
+    async def forget(self) -> Any:
+        """Hide what was said so far from the models, or show it again."""
+        payload = await request.json(default={})
+        chat = str(payload.get("chat") or "")
+        self.plugin.forget(chat, undo=bool(payload.get("undo")))
+        return json_response({"start": self.plugin.start_of(chat)})
+
+    # ---- memory ----
+
+    @guarded
+    async def members(self) -> Any:
+        """Everyone in a chat with their names and facts, and the diary."""
+        chat, query = self._text("chat"), self._text("q").lower()
+        people = []
+        for member in self.store.members(chat):
+            label = member["call"] or clean_name(member["name"])
+            texts = [
+                member["uid"],
+                *all_names(member),
+                *(f["text"] for f in member["facts"]),
+            ]
+            if query and not any(query in text.lower() for text in texts):
+                continue
+            used = other_names(member, label)
+            people.append(
+                {
+                    **member,
+                    "label": label,
+                    "nickname": clean_name(member["name"]),
+                    "aliases": [
+                        {
+                            "text": alias["text"],
+                            "auto": bool(alias.get("auto")),
+                            "used": alias["text"] in used,
+                        }
+                        for alias in member["aliases"]
+                        if not alias.get("off") and alias["text"] != label
+                    ],
+                }
+            )
+        people.sort(key=lambda member: (not member["facts"], -member["messages"]))
+        last = int(self.store.get_meta(f"learned:{chat}", "0"))
+        return json_response(
+            {
+                "members": people[:300],
+                "diary": self.store.diary(chat),
+                "waiting": self.store.count_after(chat, last),
+                "learning": chat in self.plugin.learning,
+                "last": {
+                    key: self._last_learning(chat).get(key)
+                    for key in ("ts", "first", "last", "error")
+                },
+            }
+        )
+
+    def _last_learning(self, chat: str) -> dict[str, Any]:
+        return json.loads(self.store.get_meta(f"learning:{chat}", "{}"))
+
+    @guarded
+    async def learning(self) -> Any:
+        """What the last round of remembering read, and what came out of it."""
+        return json_response(self._last_learning(self._text("chat")))
+
+    @guarded
+    async def save_member(self) -> Any:
+        """Replace one person's names and facts with the edited ones."""
+        payload = await request.json(default={})
+        chat, uid = str(payload.get("chat") or ""), str(payload.get("uid") or "")
+        members = {member["uid"]: member for member in self.store.members(chat)}
+        member = members.pop(uid, None)
+        if member is None:
+            return error_response("没有这个人", status_code=404)
+        call = (
+            clean_name(str(payload["call"]))
+            if str(payload.get("call") or "").strip()
+            else ""
+        )
+        wanted = [
+            str(item).strip()[: ALIAS_LENGTH.stop - 1]
+            for item in payload.get("aliases") or []
+        ]
+        wanted = [name for name in dict.fromkeys(wanted) if name and name != call]
+        names, corrected = {name for name in [call, *wanted] if name}, {}
+        for other in members.values():
+            label = other["call"] or clean_name(other["name"])
+            heard = {a["text"] for a in other["aliases"] if a.get("auto")}
+            chosen = {label, *(set(other_names(other, "")) - heard)}
+            if clash := names & chosen:
+                return error_response(
+                    f"「{clash.pop()}」已经是{label}的称呼了，换一个。"
+                )
+            if names & heard:
+                # It was only heard; what the user enters is right.
+                corrected[other["uid"]] = [
+                    {"text": a["text"], "off": True} if a["text"] in names else a
+                    for a in other["aliases"]
+                ]
+        known = {
+            alias["text"]: alias for alias in member["aliases"] if not alias.get("off")
+        }
+        aliases = [known.get(name) or {"text": name} for name in wanted[:MAX_ALIASES]]
+        # A name that was learned and then removed must not be learned again.
+        aliases += [
+            {"text": alias["text"], "off": True}
+            for alias in member["aliases"]
+            if alias["text"] not in (*wanted, call)
+            and (alias.get("auto") or alias.get("off"))
+        ]
+        stored = {fact["text"]: fact for fact in member["facts"]}
+        facts = []
+        for item in payload.get("facts") or []:
+            text = str(item.get("text") or "").strip()[: memory.MAX_FACT_CHARS * 2]
+            if text:
+                fact = dict(stored.get(text) or {"text": text, "ts": time.time()})
+                fact["pinned"] = bool(item.get("pinned"))
+                facts.append(fact)
+        self.store.update_member(chat, uid, call=call, aliases=aliases, facts=facts)
+        for other, left in corrected.items():
+            self.store.update_member(chat, other, aliases=left)
+        return json_response(
+            {
+                "saved": True,
+                "corrected": [
+                    members[other]["call"] or clean_name(members[other]["name"])
+                    for other in corrected
+                ],
+            }
+        )
+
+    @guarded
+    async def save_diary(self) -> Any:
+        """Change or, with empty text, delete one diary entry."""
+        payload = await request.json(default={})
+        day = str(payload.get("day") or "")
+        datetime.strptime(day, "%Y-%m-%d")
+        self.store.set_diary(
+            str(payload.get("chat") or ""),
+            day,
+            str(payload.get("text") or "")[:MAX_DIARY],
+        )
+        return json_response({"saved": True})
+
+    @guarded
+    async def learn(self) -> Any:
+        """Update the memory now."""
+        payload = await request.json(default={})
+        result = await self.plugin.learn(str(payload.get("chat") or ""))
+        if result.get("error"):
+            return error_response(result["error"])
+        return json_response(result)
+
+    # ---- pictures ----
+
+    @staticmethod
+    def _picture(path: str, side: int) -> str:
+        """A picture as a data URL, small enough for a list."""
+        file = Path(path) if path else None
+        if file is None or not file.is_file():
+            return ""
+        with Image.open(file) as image:
+            image = image.convert("RGB")
+            image.thumbnail((side, side))
+            buffer = io.BytesIO()
+            image.save(buffer, "JPEG", quality=78)
+        return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+    @guarded
+    async def images(self) -> Any:
+        """A page of pictures with their descriptions."""
+        items, total = self.store.list_images(
+            query=self._text("q"), kind=self._text("kind"), page=self._number("page", 1)
+        )
+        thumbs = await asyncio.gather(
+            *(
+                asyncio.to_thread(self._picture, item["path"], THUMB_SIDE)
+                for item in items
+            )
+        )
+        for item, thumb in zip(items, thumbs, strict=True):
+            item.pop("path")
+            item["thumb"] = thumb
+        return json_response({"items": items, "total": total})
+
+    @guarded
+    async def thumb(self) -> Any:
+        """One picture in full size."""
+        row = self.store.image(self._text("key"))
+        if row is None:
+            return error_response("没有这张图", status_code=404)
+        picture = await asyncio.to_thread(self._picture, row["path"], 1024)
+        return json_response(
+            {
+                "picture": picture,
+                "caption": row["caption"],
+                "sticker": bool(row["sticker"]),
+                "error": row["error"],
+            }
+        )
+
+    @guarded
+    async def save_image(self) -> Any:
+        """Edit a description, or have the picture described again."""
+        payload = await request.json(default={})
+        key = str(payload.get("key") or "")
+        if self.store.image(key) is None:
+            return error_response("没有这张图", status_code=404)
+        if payload.get("again"):
+            task = self.plugin.captioner.request(key, force=True)
+            if task is None:
+                return error_response("原图已经清理掉了，只能手动改")
+            await asyncio.wait([task], timeout=90)
+        else:
+            caption = str(payload.get("caption") or "").strip()[:400]
+            if not caption:
+                return error_response("描述不能为空")
+            self.store.set_caption(key, caption, edited=True)
+            self.store.set_sticker(key, bool(payload.get("sticker")))
+        row = self.store.image(key)
+        if row["error"]:
+            return error_response(f"没看成：{row['error']}")
+        return json_response(
+            {
+                "caption": row["caption"],
+                "sticker": row["sticker"],
+                "edited": row["edited"],
+            }
+        )
+
+    # ---- settings ----
+
+    async def _persona(self, chat: str) -> dict[str, Any] | None:
+        """The AstrBot persona that answers in a chat."""
+        persona = await self.plugin.persona_of(chat) if chat else None
+        if not persona:
+            return None
+        return {
+            "id": persona["name"],
+            "text": persona["prompt"],
+            "dialogs": len(persona.get("begin_dialogs") or []),
+        }
+
+    def _versions(self, key: str) -> list[dict[str, Any]]:
+        return json.loads(self.store.get_meta(f"old:{key}", "[]"))
+
+    def _keep_version(self, key: str, text: str) -> None:
+        """Remember a text that is about to be replaced."""
+        older = [item for item in self._versions(key) if item["text"] != text]
+        kept = [{"ts": time.time(), "text": text}, *older][:MAX_VERSIONS]
+        self.store.set_meta(f"old:{key}", json.dumps(kept, ensure_ascii=False))
+
+    @guarded
+    async def settings(self) -> Any:
+        """Everything that can be changed, and what is built in."""
+        chat = self._text("chat")
+        persona, settings = await self._persona(chat), self.plugin.settings_of(chat)
+        keys = list(prompts.BUILTIN)
+        versions = {key: self._versions(key) for key in keys}
+        if persona is not None:
+            versions["persona"] = self._versions(f"persona:{persona['id']}")
+        return json_response(
+            {
+                "schema": SCHEMA,
+                "values": clean_config(self.plugin.config),
+                "bot": settings.bot,
+                "persona": persona,
+                "builtin": await self.plugin.texts_of(chat, Settings()),
+                "versions": versions,
+                "fixed": {
+                    "writing": writing_format(self.plugin.features()),
+                    "gate": prompts.GATE_FORMAT.replace("{bot}", settings.bot),
+                    "memory": prompts.MEMORY_FORMAT.format(
+                        day="某天", limit=memory.MAX_FACTS
+                    ),
+                },
+                "providers": [
+                    {
+                        "id": provider.meta().id,
+                        "model": provider.get_model(),
+                    }
+                    for provider in self.plugin.context.get_all_providers()
+                ],
+            }
+        )
+
+    @guarded
+    async def save_settings(self) -> Any:
+        """Save without reloading the plugin."""
+        payload = await request.json(default={})
+        values = payload.get("values")
+        if not isinstance(values, dict):
+            return error_response("没有收到设置")
+        before = clean_config(self.plugin.config)["prompts"]
+        for group, spec in SCHEMA.items():
+            submitted = values.get(group)
+            if not isinstance(submitted, dict):
+                continue
+            current = dict(self.plugin.config.get(group) or {})
+            for key, item in spec["items"].items():
+                if key in submitted:
+                    current[key] = clean_value(item, submitted[key])
+            self.plugin.config[group] = current
+        texts = self.plugin.config["prompts"]
+        for key, builtin in prompts.BUILTIN.items():
+            if texts.get(key) == builtin:
+                # Later versions of the plugin may improve what was not changed.
+                texts[key] = ""
+            if before[key] and before[key] != texts.get(key):
+                self._keep_version(key, before[key])
+        self.plugin.config.save_config()
+        return json_response({"values": clean_config(self.plugin.config)})
+
+    @guarded
+    async def save_persona(self) -> Any:
+        """Change the persona's text in AstrBot and keep the previous one."""
+        payload = await request.json(default={})
+        persona = await self._persona(str(payload.get("chat") or ""))
+        text = str(payload.get("text") or "").strip()
+        if persona is None or persona["id"] != payload.get("id"):
+            return error_response("这个聊天用的人格已经换了，刷新后再改。")
+        if not text:
+            return error_response("人格不能是空的。")
+        if text != persona["text"]:
+            self._keep_version(f"persona:{persona['id']}", persona["text"])
+            await self.plugin.context.persona_manager.update_persona(
+                persona["id"], system_prompt=text
+            )
+        return json_response({"saved": True})
+
+    @guarded
+    async def preview(self) -> Any:
+        """Every prompt in full, for unsaved changes and the current chat."""
+        payload = await request.json(default={})
+        settings = Settings.read(payload.get("values") or self.plugin.config)
+        chat = str(payload.get("chat") or "")
+        bot = settings.names[0] if settings.names else self.plugin.settings_of(chat).bot
+        texts = await self.plugin.texts_of(chat, settings)
+        recent, whole = self.plugin._view(chat, 12), self.plugin._view(chat)
+        if not recent.messages:
+            return error_response("这个聊天还没有记录。")
+        persona = await self._persona(chat)
+        last = next(
+            (m for m in reversed(whole.messages) if not m.is_self), whole.messages[-1]
+        )
+        reply = reply_prompt(
+            whole,
+            Decision(True, to=[last.no], source="called"),
+            [last],
+            features=self.plugin.features(),
+            now=time.time(),
+            max_images=settings.photos,
+            texts=texts,
+            facts=settings.memory,
+            diary=diary_text(self.store, chat, time.time()) if settings.memory else "",
+        )
+        gate = gate_prompt(
+            recent,
+            bot,
+            level=settings.level,
+            new_from=recent.messages[-min(3, len(recent.messages))].no,
+            joined=0,
+            texts=texts,
+        )
+        learn = memory.memory_prompt(
+            self.store, chat, recent, bot, day=day_key(time.time()), texts=texts
+        )
+        text = str(payload.get("persona") or (persona or {}).get("text") or "")
+        return json_response(
+            {
+                "reply": [
+                    ["人格", text[: MAX_TEXT * 4]],
+                    ["规则", reply.rules],
+                    ["聊天记录", reply.log],
+                    ["这次要它做什么", reply.now],
+                ],
+                "gate": [["判断规则", gate[0]], ["聊天和新消息", gate[1]]],
+                "vision": [
+                    ["总要求", prompts.VISION_SYSTEM],
+                    ["QQ 说是表情包的", vision_prompt(True, False, bot, texts)],
+                    ["其他图片", vision_prompt(False, False, bot, texts)],
+                ],
+                "memory": [["整理规则", learn.system], ["材料", learn.prompt]],
+            }
+        )
+
+    @guarded
+    async def mute(self) -> Any:
+        """Silence the bot for a while, or let it speak again."""
+        payload = await request.json(default={})
+        chat = str(payload.get("chat") or "")
+        minutes = min(max(int(payload.get("minutes") or 0), 0), 7 * 24 * 60)
+        until = (
+            (datetime.now() + timedelta(minutes=minutes)).timestamp() if minutes else 0
+        )
+        self.store.set_meta(f"mute:{chat}", str(until))
+        return json_response({"muted": minutes * 60})

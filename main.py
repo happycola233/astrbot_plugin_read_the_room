@@ -34,6 +34,7 @@ from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
 from astrbot.core.star.filter.command import CommandFilter
 from astrbot.core.star.filter.command_group import CommandGroupFilter
 from astrbot.core.utils.io import download_image_by_url
+from astrbot.core.utils.plugin_scope import current_plugin_id
 
 from . import qq
 from .core import memory, prompts
@@ -71,6 +72,8 @@ from .panel import Panel
 
 PLUGIN_NAME = "astrbot_plugin_read_the_room"
 MESSAGE_KEY = "read_the_room_message"
+SEEN_KEY = "read_the_room_seen"
+NOTE_KEY = "read_the_room_note"
 RUN_KEY = "read_the_room_run"
 CURRENT_RUN: ContextVar[Run | None] = ContextVar("read_the_room_run", default=None)
 
@@ -216,11 +219,15 @@ class ReadTheRoom(Star):
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=sys.maxsize)
     async def take_over(self, event: AstrMessageEvent):
-        """Keep AstrBot from answering on its own.
+        """Make sure nobody else answers for the bot or hides a message from it.
 
-        Its built-in handlers would reply without the chat log, and the one for
-        a bare "@bot" swallows the next message. They run right after this one,
-        so they can still be taken off the list.
+        AstrBot's built-in handlers would reply without the chat log, and the
+        one for a bare "@bot" swallows the next message. They run right after
+        this one, so they can still be taken off the list.
+
+        A plugin that runs before ``remember`` may keep a message to itself,
+        such as one that answers video links. That message is stored anyway,
+        marked as taken care of, and never reaches ``decide``.
 
         Args:
             event: Any event.
@@ -234,6 +241,25 @@ class ReadTheRoom(Star):
             if handler.handler_name not in BUILTIN_ANSWERS
             or not handler.handler_module_path.endswith(BUILTIN_STAR)
         ]
+        stop = event.stop_event
+
+        def stop_and_remember() -> None:
+            stop()
+            if event.get_extra(SEEN_KEY):
+                return
+            running = current_plugin_id.get()
+            name = next(
+                (
+                    f"「{star.display_name or star.name}」"
+                    for star in self.context.get_all_stars()
+                    if star.plugin_id == running
+                ),
+                "别的插件",
+            )
+            event.set_extra(NOTE_KEY, f"已由{name}处理，不用回")
+            self._spawn(self.remember(event))
+
+        event.stop_event = stop_and_remember
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=50)
     async def remember(self, event: AstrMessageEvent):
@@ -248,8 +274,9 @@ class ReadTheRoom(Star):
             event: Any event of the QQ platform.
         """
         raw = qq.raw_event(event)
-        if raw is None:
+        if raw is None or event.get_extra(SEEN_KEY):
             return
+        event.set_extra(SEEN_KEY, True)
         chat = self.chat_of(event)
         if not self.in_scope(chat):
             return
@@ -294,6 +321,7 @@ class ReadTheRoom(Star):
             mid=str(event.message_obj.message_id),
             reply_to=reply_to,
             hidden=uid in settings.ignore,
+            note=event.get_extra(NOTE_KEY) or "",
         )
         self.store.note_role(chat, uid, (raw.get("sender") or {}).get("role") or "")
         if not self.store.add(message):
@@ -767,7 +795,7 @@ class ReadTheRoom(Star):
         numbers = {message.no for message in new}
         first = next((m.no for m in view.messages if m.no in numbers), new[0].no)
         if is_trivial(new) and not just_spoke(view.messages, first):
-            return Decision(False, reason="只有图或语气词", source="skip")
+            return Decision(False, reason="只有图、链接或语气词", source="skip")
         system, prompt = gate_prompt(
             view,
             settings.bot,

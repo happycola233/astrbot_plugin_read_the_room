@@ -173,7 +173,7 @@ class Log:
         elif message.reply_to:
             head += " 回复了一条更早的消息"
         line = f"{head}：{self.body(message, limit=limit)}"
-        if message.is_self and message.note:
+        if message.note:
             line += f"\n    （{message.note}）"
         return line
 

@@ -659,7 +659,7 @@ function chatRow(item, previous) {
     notes.push(["undo", `${dayName(item.recalled) === day ? "" : `${dayName(item.recalled)} `}${clock(item.recalled)} ${by}`]);
   }
   if (item.hidden) notes.push(["hidden", "在不理的名单里，没给它看"]);
-  if (item.note) notes.push(["search", item.note]);
+  if (item.note) notes.push([item.self ? "search" : "check", item.note]);
   const marked = state.range?.mark === item.no;
   return `${head}<div class="line ${item.self ? "self" : ""} ${follows && !marked ? "follows" : ""} ${item.recalled ? "recalled" : ""} ${marked ? "marked" : ""}">
     <span class="avatar" aria-hidden="true">${esc([...name][0] || "?")}</span>

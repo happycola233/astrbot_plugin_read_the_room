@@ -11,6 +11,8 @@ from .models import Decision, Message
 from .render import Log, span_label
 
 FILLER_PATTERN = re.compile(r"[\W_哈草嗯啊哦呃hH]+")
+# A message that is nothing but a link.
+LINK_PATTERN = re.compile(r"\s*(?:https?://|(?:[a-z0-9-]+\.)+[a-z]+/)[!-~]+\s*", re.I)
 # The bot counts as part of the conversation for this long after it spoke.
 JUST_SPOKE_MESSAGES = 3
 JUST_SPOKE_SECONDS = 300
@@ -81,12 +83,13 @@ def gate_status(bot: str, messages: list[Message], joined: int) -> str:
 def is_trivial(messages: list[Message]) -> bool:
     """Whether some messages hold nothing worth asking the model about.
 
-    That is pictures without a word, "？", "哈哈哈" and the like.
+    That is pictures or links without a word, "？", "哈哈哈" and the like.
     """
     for message in messages:
         if any(part.get("t") in ("voice", "card", "forward") for part in message.parts):
             return False
-        if len(FILLER_PATTERN.sub("", message.text())) > 1:
+        text = LINK_PATTERN.sub("", message.text())
+        if len(FILLER_PATTERN.sub("", text)) > 1:
             return False
     return True
 

@@ -39,7 +39,12 @@ def test_trivial_messages_do_not_cost_a_request():
     assert is_trivial(
         [message(WANG, "？"), message(LI, "哈哈哈哈"), message(LI, parts=[picture])]
     )
+    assert is_trivial([message(WANG, "https://a.com/v/BV1?p=2"), message(LI, "a.cn/x")])
     assert not is_trivial([message(WANG, "？"), message(LI, "考过了")])
+    assert not is_trivial([message(WANG, "https://a.com/v/BV1 这个好看吗")])
+    assert not is_trivial(
+        [message(WANG, "v4.30.4"), message(LI, "https://a.com/赞一个")]
+    )
     assert not is_trivial([message(WANG, parts=[{"t": "voice", "text": ""}])])
 
 

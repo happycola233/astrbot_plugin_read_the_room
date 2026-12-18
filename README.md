@@ -59,7 +59,8 @@ AstrBot 插件：让机器人像群友一样在 QQ 群里聊天。它看得懂�
 | 回复写好时已经隔了 3 条以上新消息 | 自动引用原话 |
 | 消息撤回了 | 还没回就不回；正在写就停下；分段发到一半，后面的不再发。记录里保留原文，标着「已撤回」，告诉模型别接、别提 |
 | 它自己的话被管理员撤回 | 标着「被撤回」，让它别再说类似的 |
-| 只有表情包、「？」「哈哈哈」 | 不去问模型 |
+| 只有表情包、链接、「？」「哈哈哈」 | 不去问模型 |
+| 消息已经被别的插件接走，比如发视频链接让解析插件下载 | 只记下来，标着是哪个插件处理的，不判断也不回 |
 | 模型报错 | 不发到群里，原因写在决策记录里 |
 | 有人说「云朵闭嘴」（前面是机器人的名字） | 安静 10 分钟，照样看消息，说「云朵张嘴」恢复。这两句话可以改 |
 
@@ -121,7 +122,7 @@ Claude 默认不返回思考内容。在模型条目的 `custom_extra_body` 里�
 | 插件 | 作用 |
 | --- | --- |
 | [QQ 消息增强](https://github.com/happycola233/astrbot_plugin_qq_message_plus) | 把回复里的 `[分段]`、`/汪汪` 变成真的分条和 QQ 小黄脸 |
-| [表情包小偷](https://github.com/nagatoquin33/astrbot_plugin_stealer) | 提供表情包。把它的「自动发送概率」设成 0，由本插件决定什么时候发 |
+| [表情包小偷](https://github.com/nagatoquin33/astrbot_plugin_stealer) | 提供表情包。把它的「表情包发送概率」设成 0，由本插件决定什么时候发 |
 | [Claude 工具记录](https://github.com/happycola233/astrbot_plugin_claude_tool_record) | 记下 Claude 用自带工具搜过、打开过什么，下一轮也看得到 |
 | [表达学习](https://github.com/happycola233/astrbot_plugin_expression_learner) | 学群友的说话方式 |
 

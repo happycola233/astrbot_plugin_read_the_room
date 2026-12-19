@@ -247,7 +247,8 @@ let previewWatcher = null;
 const previewImage = (key) => {
   const source = previews.get(key);
   if (source === undefined) return "";
-  return source ? `<img src="${source}" alt="" />` : icon("image");
+  // Decoded at once: drawing the list again must not blank the pictures.
+  return source ? `<img src="${source}" alt="" decoding="sync" />` : icon("image");
 };
 // The box has its final size from the start, so nothing jumps when it loads.
 const preview = (key) => (previews.has(key) ? "" : `data-preview="${esc(key)}"`);

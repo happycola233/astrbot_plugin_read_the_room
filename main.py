@@ -124,7 +124,7 @@ BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
     PLUGIN_NAME,
     "happycola233",
     "让机器人像群友一样聊天：看懂上下文和图片，自己判断什么时候开口，记得自己说过什么",
-    "1.0.2",
+    "1.1.0",
 )
 class ReadTheRoom(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -147,12 +147,14 @@ class ReadTheRoom(Star):
         # Messages withdrawn before they were stored, by chat and message ID.
         self.early_recalls: dict[tuple[str, str], tuple[float, str]] = {}
         self.tasks: set[asyncio.Task] = set()
+        self.closing = False
         self.panel = Panel(self, context, PLUGIN_NAME)
         for platform in context.platform_manager.platform_insts:
             self._watch(platform)
 
     async def terminate(self):
         """Stop background work and put the QQ connection back as it was."""
+        self.closing = True
         self.recorder.detach()
         for loop in self.loops.values():
             await loop.close()
@@ -538,6 +540,7 @@ class ReadTheRoom(Star):
         return self.prepared[chat]
 
     async def _catch_up(self, chat: str, event: AstrMessageEvent) -> None:
+        self.store.set_meta(f"me:{chat}", str(event.get_self_id()))
         await self._fetch_own_name(chat, event)
         await self._fetch_history(chat, event)
 
@@ -1004,6 +1007,33 @@ class ReadTheRoom(Star):
             },
         )
 
+    @filter.on_using_llm_tool()
+    async def note_tool(self, event: AstrMessageEvent, tool: Any, tool_args: Any):
+        """Let the page show what the model is using right now.
+
+        Args:
+            event: The event that carries the reply.
+            tool: The tool that is about to run.
+            tool_args: Its arguments.
+        """
+        if (run := event.get_extra(RUN_KEY)) is not None:
+            run.data["tool"] = tool.name
+
+    @filter.on_llm_tool_respond()
+    async def forget_tool(
+        self, event: AstrMessageEvent, tool: Any, tool_args: Any, tool_result: Any
+    ):
+        """The tool is done and the model goes on.
+
+        Args:
+            event: The event that carries the reply.
+            tool: The tool that ran.
+            tool_args: Its arguments.
+            tool_result: What it returned.
+        """
+        if (run := event.get_extra(RUN_KEY)) is not None:
+            run.data.pop("tool", None)
+
     @filter.on_llm_response(priority=200000)
     async def keep_response(self, event: AstrMessageEvent, response: LLMResponse):
         """Read the answer before other plugins change it.
@@ -1412,7 +1442,7 @@ class ReadTheRoom(Star):
                 self.store.set_diary(chat, day, learned.diary)
             self.store.set_meta(f"learned:{chat}", str(max(m.id for m in new)))
             self.learn_failures.pop(chat, None)
-            await asyncio.to_thread(self.captioner.trim, MAX_IMAGE_BYTES)
+            await asyncio.to_thread(self.captioner.files.trim, MAX_IMAGE_BYTES)
             logger.info(f"[{chat}] Read {len(new)} messages, {changed} people changed")
             return {"messages": len(new), "people": changed, **stats}
         except Exception as error:

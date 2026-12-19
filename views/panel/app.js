@@ -15,6 +15,13 @@ const LOOP_STATES = {
   deciding: "在想要不要开口",
   replying: "正在写回复",
 };
+const TOOLS = {
+  read_web_page: "在读网页",
+  search_chat: "在翻聊天记录",
+  remember: "在记事情",
+  qq_react: "在贴表情",
+  qq_poke: "在戳人",
+};
 // What became of a decision: text and tone.
 const OUTCOMES = {
   writing: ["正在写", "busy"],
@@ -80,6 +87,7 @@ const state = {
   open: 0,
   chatLog: [],
   chatMore: false,
+  chatNewer: false,
   chatStart: 0,
   chatTotal: null,
   chatPage: 1,
@@ -93,6 +101,10 @@ const state = {
   imageKind: "",
   imageQuery: "",
   imagePage: 1,
+  // What the bot does right now in every chat, as the server last said.
+  live: null,
+  // Says so while the bot is told to be quiet.
+  quiet: "",
   settings: null,
   draft: null,
   // Edited text of the AstrBot persona that answers in the current chat.
@@ -215,20 +227,103 @@ const searchBox = (id, value, placeholder) =>
   `<label class="search">${icon("search")}<input id="${id}" type="search" value="${esc(value)}" placeholder="${placeholder}" aria-label="${placeholder}" /></label>`;
 const skeleton = (rows) => `<div class="card skeleton">${"<i></i>".repeat(rows)}</div>`;
 
-// Picture descriptions inside a message become small labels; the ones with a
-// stored picture open it.
+// The letter shows until the picture from QQ is there, or if it never comes.
+const avatar = (name, uid) =>
+  `<span class="avatar" aria-hidden="true">${esc([...name][0] || "?")}${
+    /^[1-9]\d{4,11}$/.test(uid)
+      ? `<img src="https://q1.qlogo.cn/g?b=qq&nk=${uid}&s=100" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+      : ""
+  }</span>`;
+
+// ---- small pictures ----
+
+// Data URLs by picture key; an empty one means the file is gone.
+const previews = new Map();
+const asked = new Set();
+let wanted = [];
+let previewTimer = null;
+let previewWatcher = null;
+
+const previewImage = (key) => {
+  const source = previews.get(key);
+  if (source === undefined) return "";
+  return source ? `<img src="${source}" alt="" />` : icon("image");
+};
+// The box has its final size from the start, so nothing jumps when it loads.
+const preview = (key) => (previews.has(key) ? "" : `data-preview="${esc(key)}"`);
+
+async function loadPreviews() {
+  const keys = wanted.splice(0, 4);
+  if (wanted.length) previewTimer = setTimeout(loadPreviews, 30);
+  let found = {};
+  try {
+    found = await bridge.apiGet("pictures", { keys: keys.join(",") });
+  } catch {
+    // Asked again the next time they come into view.
+    for (const key of keys) asked.delete(key);
+    return;
+  }
+  for (const key of keys) {
+    previews.set(key, found[key] || "");
+    asked.delete(key);
+    for (const box of document.querySelectorAll(`[data-preview="${key}"]`)) {
+      box.innerHTML = previewImage(key);
+      box.removeAttribute("data-preview");
+      box.classList.add("arrived");
+    }
+  }
+}
+
+// Load pictures shortly before they scroll into view.
+function watchPreviews(root) {
+  previewWatcher?.disconnect();
+  previewWatcher = new IntersectionObserver(
+    (entries) => {
+      for (const { target, isIntersecting } of entries) {
+        const key = target.dataset.preview;
+        if (!isIntersecting || !key) continue;
+        previewWatcher.unobserve(target);
+        if (asked.has(key)) continue;
+        asked.add(key);
+        wanted.push(key);
+      }
+      clearTimeout(previewTimer);
+      if (wanted.length) previewTimer = setTimeout(loadPreviews, 30);
+    },
+    { root, rootMargin: "500px 0px" },
+  );
+  for (const box of view.querySelectorAll("[data-preview]")) previewWatcher.observe(box);
+}
+
+// A picture in the message list: at most this big, never bigger than it is.
+function pictureHtml({ key, sticker, size }, words, query) {
+  const [width, height] = size;
+  const scale = Math.min(1, (sticker ? 120 : 240) / Math.max(width, height));
+  const least = sticker ? 36 : 72;
+  const shown = [width, height].map((side) => Math.max(least, Math.round(side * scale)));
+  return `<span class="shot${sticker ? " sticker" : ""}"><button type="button" class="preview" data-do="picture" data-key="${esc(key)}" ${preview(key)}
+    style="width:${shown[0]}px;aspect-ratio:${shown[0]}/${shown[1]}" aria-label="看大图：${esc(words)}">${previewImage(key)}</button>
+    <small class="${query ? "whole" : ""}" title="${esc(words)}">${highlight(words, query)}</small></span>`;
+}
+
+const PICTURE = /(\[(?:表情包|图片)(?:：[^\]]*)?\])/g;
+
+// Pictures inside a message are shown when their size is known. Elsewhere,
+// and once the file is gone, the description is a small label.
 function messageHtml(text, images = [], query = "") {
   let index = 0;
   return text
-    .split(/(\[(?:表情包|图片)(?:：[^\]]*)?\])/g)
+    .split(PICTURE)
     .map((piece, position) => {
       if (position % 2 === 0) return highlight(piece, query);
       const sticker = piece.startsWith("[表情包");
       const words = piece.slice(1, -1).replace(/^(表情包|图片)：?/, "") || "还没有说明";
-      const key = images[index++];
+      const image = images[index++];
+      if (image?.size) return pictureHtml(image, words, query);
+      const key = image?.key;
       const body = `${icon(sticker ? "smile" : "image")}<span>${highlight(words, query)}</span>`;
       return key
-        ? `<button type="button" class="pic" data-do="picture" data-key="${esc(key)}" title="看原图">${body}</button>`
+        ? `<button type="button" class="pic" data-do="picture" data-key="${esc(key)}" title="看说明">${body}</button>`
         : `<span class="pic">${body}</span>`;
     })
     .join("");
@@ -277,6 +372,43 @@ for (const dialog of [$("dialog"), $("drawer")]) {
   });
 }
 
+// ---- lists that load more while scrolling ----
+
+const spinner = `<span class="spin" role="status" aria-label="正在加载"></span>`;
+const edge = (way) => `<div class="more" data-way="${way}">${spinner}</div>`;
+let edgeWatcher = null;
+
+function watchEdges(root) {
+  edgeWatcher?.disconnect();
+  edgeWatcher = new IntersectionObserver(
+    (entries) => {
+      for (const { target, isIntersecting } of entries) if (isIntersecting) void loadMore(target);
+    },
+    { root, rootMargin: "400px 0px" },
+  );
+  for (const row of view.querySelectorAll("[data-way]")) edgeWatcher.observe(row);
+}
+
+async function loadMore(row) {
+  if (row.dataset.busy) return;
+  row.dataset.busy = "1";
+  row.innerHTML = spinner;
+  const mine = ticket;
+  try {
+    await TABS[state.tab].more(row.dataset.way, () => mine === ticket);
+  } catch {
+    delete row.dataset.busy;
+    row.innerHTML = `<button class="btn small" type="button" data-do="more">没加载出来，再试一次</button>`;
+  }
+}
+
+// What stays of a list when its newest entries were loaded again: the older
+// ones, or nothing when the two no longer meet.
+function stillValid(shown, latest) {
+  const known = new Set(latest.map((item) => item.id));
+  return shown.some((item) => known.has(item.id)) ? shown.filter((item) => !known.has(item.id)) : [];
+}
+
 // ---- header ----
 
 function renderHeader() {
@@ -298,15 +430,52 @@ function renderHeader() {
   const chat = currentChat();
   $("state").hidden = !chat;
   $("mute").hidden = !chat;
+  $("forget").hidden = !chat;
   if (!chat) return;
   const muted = chat.muted > 0;
   const left = chat.muted >= 3600 ? `${(chat.muted / 3600).toFixed(1).replace(/\.0$/, "")} 小时` : `${Math.ceil(chat.muted / 60)} 分钟`;
-  $("state").className = `state ${muted ? "muted" : chat.state}`;
-  $("state").innerHTML = `<i></i>${muted ? `安静中，还有 ${left}` : LOOP_STATES[chat.state] || ""}`;
+  state.quiet = muted ? `安静中，还有 ${left}` : "";
+  renderDoing();
+  $("mute").title = muted ? "让它说话" : "让它安静";
   $("mute").innerHTML = muted ? `${icon("sound")}<span>让它说话</span>` : `${icon("mute")}<span>让它安静</span>`;
   for (const tab of document.querySelectorAll("#tabs [data-tab]")) {
     tab.classList.toggle("flag", tab.dataset.tab === "overview" && state.overview.problems.length > 0);
   }
+}
+
+// What the bot does right now, in the header and below the messages.
+function renderDoing() {
+  const now = state.live?.chats[state.chat] || { state: currentChat()?.state || "idle" };
+  const replying = now.state === "replying" && now.to?.length;
+  const people = replying ? `${now.to.slice(0, 2).join("、")}${now.to.length > 2 ? ` 等 ${now.to.length} 人` : ""}` : "";
+  const text = replying ? `正在回 ${people}` : LOOP_STATES[now.state] || "";
+  const tone = state.quiet && !replying ? "muted" : now.state;
+  const label = tone === "muted" ? state.quiet : text;
+  const step = !replying
+    ? ""
+    : now.sending
+      ? "在发"
+      : now.tool
+        ? TOOLS[now.tool] || `在用 ${now.tool}`
+        : now.redo
+          ? "对方又补充了，在重写"
+          : "在写";
+  $("state").className = `state ${tone}`;
+  $("state").innerHTML = `<i></i><span>${esc(label)}</span>`;
+  const strip = $("doing");
+  if (!strip) return;
+  strip.className = `doing state ${tone}`;
+  strip.innerHTML = `<i></i><span>${esc(label)}</span>${step ? `<span>${esc(step)}</span>` : ""}<time id="doing-time"></time>`;
+  renderDoingTime();
+}
+
+function renderDoingTime() {
+  const now = state.live?.chats[state.chat];
+  const box = $("doing-time");
+  if (!box || !now) return;
+  const age = state.live.ages[state.chat] + (performance.now() - state.live.at) / 1000;
+  const resting = now.state === "idle" || (state.quiet && now.state !== "replying");
+  box.textContent = resting ? "" : `${Math.floor(age)} 秒`;
 }
 
 function renderTabs() {
@@ -497,15 +666,23 @@ function decisionRow(item) {
   </button>`;
 }
 
-async function loadDecisions(more = false) {
-  const before = more ? state.decisions[state.decisions.length - 1]?.id : 0;
+async function loadDecisions(renew = false) {
   const { items } = await bridge.apiGet("decisions", {
     chat: state.chat,
     kind: state.tab === "decisions" ? state.kind : "",
-    ...(before ? { before } : {}),
   });
-  state.decisions = more ? [...state.decisions, ...items] : items;
+  const older = renew ? stillValid(state.decisions, items) : [];
+  state.decisions = [...items, ...older];
+  if (!older.length) state.decisionsEnd = items.length < 40;
+}
+
+async function moreDecisions(way, current) {
+  const before = state.decisions[state.decisions.length - 1]?.id;
+  const { items } = await bridge.apiGet("decisions", { chat: state.chat, kind: state.kind, before });
+  if (!current() || state.decisions[state.decisions.length - 1]?.id !== before) return;
+  state.decisions.push(...items);
   state.decisionsEnd = items.length < 40;
+  renderDecisions();
 }
 
 function renderDecisions() {
@@ -521,8 +698,9 @@ function renderDecisions() {
   view.innerHTML = `<div class="toolbar">${segmented("kind", KINDS, state.kind)}</div>
     <section class="card">
       ${rows ? `<div class="feed long">${rows}</div>` : empty("没有这类记录", "换个筛选看看，或者等群里热闹一点。")}
-      ${rows && !state.decisionsEnd ? `<div class="more"><button class="btn" type="button" data-do="more-decisions">更早的</button></div>` : ""}
+      ${rows && !state.decisionsEnd ? edge("older") : ""}
     </section>`;
+  watchEdges(document);
 }
 
 function tokensText(stats, prefix) {
@@ -624,20 +802,69 @@ const filtered = () => Boolean(state.range) || Object.values(state.filter).some(
 const messagesLink = (text, first, last = 0, tone = "link") =>
   `<button type="button" class="${tone}" data-do="show-messages" data-first="${first}" data-last="${last}" title="看当时的原文">${text}</button>`;
 
-async function loadChat(more = false) {
-  const page = more ? state.chatPage + 1 : 1;
+const chatQuery = () => {
   const wanted = Object.fromEntries(Object.entries(state.filter).filter(([, value]) => value));
-  const answer = await bridge.apiGet("messages", {
-    chat: state.chat,
-    ...(state.range ? { from: state.range.first, to: state.range.last } : filtered() ? { ...wanted, page } : {}),
-    ...(more && !filtered() ? { before: state.chatLog[0]?.id || 0 } : {}),
-  });
-  state.chatLog = more ? [...answer.items, ...state.chatLog] : answer.items;
-  state.chatPage = page;
+  if (state.range) return { chat: state.chat, from: state.range.first, to: state.range.last };
+  return { chat: state.chat, ...wanted };
+};
+
+async function loadChat() {
+  const answer = await bridge.apiGet("messages", chatQuery());
+  state.chatLog = answer.items;
+  state.chatPage = 1;
   state.chatMore = answer.more;
+  state.chatNewer = answer.newer;
   state.chatStart = answer.start;
   state.chatTotal = answer.total;
   state.people = answer.people || state.people;
+}
+
+async function moreChat(way, current) {
+  const log = state.chatLog;
+  const [first, last] = [log[0], log[log.length - 1]];
+  const ask = chatQuery();
+  if (way === "newer") Object.assign(ask, { from: last.no + 1, to: last.no + 60 });
+  else if (state.range) Object.assign(ask, { from: Math.max(1, first.no - 60), to: first.no - 1 });
+  else if (filtered()) ask.page = state.chatPage + 1;
+  else ask.before = first.id;
+  const answer = await bridge.apiGet("messages", ask);
+  // Someone else changed the list meanwhile; the new edge asks again.
+  if (!current() || state.chatLog[0] !== first || state.chatLog[state.chatLog.length - 1] !== last) return;
+  if (way === "newer") {
+    state.chatLog = [...log, ...answer.items];
+    state.chatNewer = answer.newer && answer.items.length > 0;
+    if (!state.chatNewer) {
+      // Scrolled all the way down: this is the normal list again.
+      state.range = null;
+      renderChat("here");
+      return;
+    }
+  } else {
+    state.chatLog = [...answer.items, ...log];
+    state.chatMore = answer.more && answer.items.length > 0;
+    if (ask.page) state.chatPage = ask.page;
+  }
+  renderLog(way === "newer" ? "here" : "end-distance");
+}
+
+// Put what is new under the plain list, without moving what is being read.
+async function refreshChat(current) {
+  const answer = await bridge.apiGet("messages", { chat: state.chat });
+  const log = $("log");
+  if (!current() || !log || filtered()) return;
+  const selected = getSelection();
+  if (!selected.isCollapsed && log.contains(selected.anchorNode)) return;
+  const newest = state.chatLog[state.chatLog.length - 1]?.id || 0;
+  const older = stillValid(state.chatLog, answer.items);
+  const next = [...older, ...answer.items];
+  if (answer.start === state.chatStart && JSON.stringify(next) === JSON.stringify(state.chatLog)) return;
+  const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+  if (!older.length) state.chatMore = answer.more;
+  state.chatLog = next;
+  state.chatStart = answer.start;
+  state.people = answer.people || state.people;
+  renderLog(atEnd || !older.length ? "end" : "here");
+  if (!atEnd && answer.items.some((item) => item.id > newest)) $("to-end").hidden = false;
 }
 
 function chatRow(item, previous) {
@@ -661,20 +888,18 @@ function chatRow(item, previous) {
   if (item.hidden) notes.push(["hidden", "在不理的名单里，没给它看"]);
   if (item.note) notes.push([item.self ? "search" : "check", item.note]);
   const marked = state.range?.mark === item.no;
+  const bare = !item.quote && item.images.some((image) => image.size) && !item.text.replace(PICTURE, "").trim();
   return `${head}<div class="line ${item.self ? "self" : ""} ${follows && !marked ? "follows" : ""} ${item.recalled ? "recalled" : ""} ${marked ? "marked" : ""}">
-    <span class="avatar" aria-hidden="true">${esc([...name][0] || "?")}</span>
+    ${avatar(name, item.self ? currentChat()?.bot : item.uid)}
     <div class="said-by"><b title="${esc(who)}">${esc(name)}</b><em>#${item.no}</em></div>
-    <div class="bubble" title="#${item.no}，${clock(item.ts)}">${quote}${messageHtml(item.text, item.images, state.filter.q)}</div>${why}
+    <div class="bubble${bare ? " bare" : ""}" title="#${item.no}，${clock(item.ts)}">${quote}${messageHtml(item.text, item.images, state.filter.q)}</div>${why}
     ${notes.map(([name, text]) => `<p class="note">${icon(name)}<span>${esc(text)}</span></p>`).join("")}
   </div>`;
 }
 
-function renderChat({ keep = false } = {}) {
-  const old = $("log");
-  const fromBottom = keep && old ? old.scrollHeight - old.scrollTop : 0;
-  const { q, uid, kind, day } = state.filter;
+function logHtml() {
   const start = filtered() ? 0 : state.chatStart;
-  const fence = `<div class="fence"><span>以上的它不再看</span><button class="btn subtle small" type="button" data-do="remember-all">还是让它看</button></div>`;
+  const fence = `<div class="fence"><span>以上的它不再看</span><button class="btn subtle small" type="button" data-do="remember-all">${icon("undo")}还是让它看</button></div>`;
   let fenced = !start;
   const rows =
     state.chatLog
@@ -684,6 +909,29 @@ function renderChat({ keep = false } = {}) {
         return (here ? fence : "") + chatRow(item, here ? null : state.chatLog[index - 1]);
       })
       .join("") + (fenced ? "" : fence);
+  if (!state.chatLog.length) {
+    return empty(filtered() ? "没有找到" : "还没有消息", filtered() ? "换个条件试试。多个词用空格隔开，要同时出现。" : "群里有人说话后，这里就会有内容。");
+  }
+  return (state.chatMore ? edge("older") : "") + rows + (state.chatNewer ? edge("newer") : "");
+}
+
+// Draw the messages. `keep` says what stays in place: "end" shows the newest,
+// "end-distance" suits older ones added on top, "here" anything added below.
+function renderLog(keep) {
+  const log = $("log");
+  const { scrollTop, scrollHeight } = log;
+  log.innerHTML = logHtml();
+  const marked = keep === "end" && log.querySelector(".marked");
+  if (marked) marked.scrollIntoView({ block: "center" });
+  else if (keep === "end") log.scrollTop = state.range ? 0 : log.scrollHeight;
+  else log.scrollTop = keep === "here" ? scrollTop : log.scrollHeight - scrollHeight + scrollTop;
+  watchEdges(log);
+  watchPreviews(log);
+}
+
+function renderChat(keep = "end") {
+  const { q, uid, kind, day } = state.filter;
+  const scrollTop = $("log")?.scrollTop;
   const people = state.people
     .map((person) => `<option value="${esc(person.uid)}" ${person.uid === uid ? "selected" : ""}>${esc(person.name)}（${person.messages}）</option>`)
     .join("");
@@ -701,23 +949,27 @@ function renderChat({ keep = false } = {}) {
         day ? `<button type="button" class="btn icon subtle small" data-do="clear-day" aria-label="不限日期">${icon("x")}</button>` : ""
       }</span>
       ${segmented("chat-kind", MESSAGE_KINDS, kind)}
-      <button class="btn" type="button" data-do="forget" ${state.chatLog.length && !filtered() ? "" : "disabled"}>从现在重新开始</button>
     </div>
-    <section class="card log" id="log" aria-label="消息">
-      ${state.chatMore ? `<div class="more"><button class="btn small" type="button" data-do="more-chat">更早的</button></div>` : ""}
-      ${rows || empty(filtered() ? "没有找到" : "还没有消息", filtered() ? "换个条件试试。多个词用空格隔开，要同时出现。" : "群里有人说话后，这里就会有内容。")}
+    <section class="card chat">
+      <div class="log" id="log" role="region" aria-label="消息" tabindex="-1"></div>
+      <button class="to-end" id="to-end" type="button" data-do="to-end" hidden>${icon("down")}有新消息</button>
+      <div class="doing state" id="doing"></div>
     </section>
-    <p class="fine under">${count}图片在给模型的记录里是文字说明，点开能看原图。</p>`;
-  const marked = $("log").querySelector(".marked");
-  if (marked) marked.scrollIntoView({ block: "center" });
-  else $("log").scrollTop = keep ? $("log").scrollHeight - fromBottom : range ? 0 : $("log").scrollHeight;
+    <p class="fine under">${count}模型看到的不是图，是图下面那行说明。</p>`;
+  const log = $("log");
+  log.addEventListener("scroll", () => {
+    if (log.scrollHeight - log.scrollTop - log.clientHeight < 60) $("to-end").hidden = true;
+  });
+  renderLog(keep === "here" ? "end" : keep);
+  if (keep === "here") log.scrollTop = scrollTop;
+  renderDoing();
 }
 
 const setStart = (button, undo) =>
   attempt(button, async () => {
     await bridge.apiPost("forget", { chat: state.chat, undo });
     await show();
-    toast(undo ? "又能看到之前的聊天了" : "好，只看之后的聊天");
+    toast(undo ? "又能看到之前的聊天了" : "清空了，只看之后的聊天。想撤销去「消息」页");
   });
 
 // ---- people ----
@@ -756,7 +1008,7 @@ function renderMemory() {
       const nickname = member.nickname === member.label ? "" : `<span>昵称 ${highlight(member.nickname, state.memoryQuery)}</span>`;
       const aliases = member.aliases.length ? `<span>也叫 ${member.aliases.map(aliasHtml).join("、")}</span>` : "";
       return `<article class="person">
-        <span class="avatar" aria-hidden="true">${esc([...member.label][0] || "?")}</span>
+        ${avatar(member.label, member.uid)}
         <div><h3>${highlight(member.label, state.memoryQuery)}${member.owner ? '<span class="badge">群主</span>' : ""}<small>${esc(member.uid)}</small></h3>
           ${nickname || aliases ? `<p class="names">${nickname}${aliases}</p>` : ""}
           <ul>${facts}</ul>
@@ -839,16 +1091,28 @@ function editDiary(day) {
 // ---- pictures ----
 
 async function loadImages() {
-  state.images = await bridge.apiGet("images", { q: state.imageQuery, kind: state.imageKind, page: state.imagePage });
+  state.imagePage = 1;
+  state.images = await bridge.apiGet("images", { q: state.imageQuery, kind: state.imageKind });
+}
+
+async function moreImages(way, current) {
+  const page = state.imagePage + 1;
+  const { items, total } = await bridge.apiGet("images", { q: state.imageQuery, kind: state.imageKind, page });
+  if (!current()) return;
+  // Pictures sent meanwhile push others onto the next page.
+  const known = new Set(state.images.items.map((item) => item.key));
+  state.images.items.push(...items.filter((item) => !known.has(item.key)));
+  state.images.total = items.length ? total : state.images.items.length;
+  state.imagePage = page;
+  renderImages();
 }
 
 function renderImages() {
   const { items, total } = state.images;
-  const pages = Math.max(1, Math.ceil(total / 40));
   const cards = items
     .map(
       (item) => `<button type="button" class="picture" data-do="picture" data-key="${esc(item.key)}">
-        <span class="frame">${item.thumb ? `<img src="${item.thumb}" alt="" loading="lazy" />` : icon("image")}</span>
+        <span class="frame" ${preview(item.key)}>${previewImage(item.key)}</span>
         <span class="caption ${item.caption ? "" : "faint"}">${item.caption ? highlight(item.caption, state.imageQuery) : item.status === "failed" ? "没看成" : "正在看…"}</span>
         <span class="fine">${item.sticker ? "表情包" : "图片"}，出现 ${item.seen} 次${item.edited ? "，手动改过" : ""}</span>
       </button>`,
@@ -869,14 +1133,15 @@ function renderImages() {
       <span class="fine">每张图只看一次，存成一句话，以后都用这句。</span>
     </div>
     ${cards ? `<div class="gallery">${cards}</div>` : `<section class="card">${empty("没有图片", state.imageQuery || state.imageKind ? "换个条件看看。" : "群里发过的图会出现在这里。")}</section>`}
-    ${
-      pages > 1
-        ? `<div class="pager"><button class="btn icon" type="button" data-do="image-page" data-by="-1" ${state.imagePage <= 1 ? "disabled" : ""} aria-label="上一页">${icon("left")}</button>
-        <span>${state.imagePage} / ${pages}</span>
-        <button class="btn icon" type="button" data-do="image-page" data-by="1" ${state.imagePage >= pages ? "disabled" : ""} aria-label="下一页">${icon("right")}</button></div>`
-        : ""
-    }`;
+    ${items.length < total ? edge("older") : ""}`;
+  watchEdges(document);
+  watchPreviews(document);
 }
+
+const pictureFacts = ({ original, size, bytes }) =>
+  original
+    ? `原图，${size.join(" × ")}，${bytes < 1048576 ? `${Math.ceil(bytes / 1024)} KB` : `${(bytes / 1048576).toFixed(1)} MB`}`
+    : "没有存原图，这是给模型看的那份，缩小过。动图会拼成 4 格。";
 
 async function openPicture(key) {
   const row = await bridge.apiGet("thumb", { key });
@@ -884,7 +1149,10 @@ async function openPicture(key) {
     title: row.sticker ? "表情包" : "图片",
     wide: true,
     body: `<div class="picture-edit">
-      <div class="frame">${row.picture ? `<img src="${row.picture}" alt="" />` : `<p class="fine">原图已经清理掉了，只剩说明。</p>`}</div>
+      <div>
+        <div class="frame${row.original && row.size[1] > row.size[0] * 2 ? " tall" : ""}">${row.picture ? `<img src="${row.picture}" alt="" />` : `<p class="fine">图片已经清理掉了，只剩说明。</p>`}</div>
+        ${row.picture ? `<p class="fine">${pictureFacts(row)}</p>` : ""}
+      </div>
       <div>
         <label class="field"><span>说明</span><textarea id="picture-caption" rows="6" maxlength="400">${esc(row.caption)}</textarea></label>
         <div class="field"><span>算哪种</span>${segmented(
@@ -894,7 +1162,7 @@ async function openPicture(key) {
             ["photo", "图片"],
           ],
           row.sticker ? "sticker" : "photo",
-        )}<small>表情包当一句话看，不描述画面；图片会在有人问时附上原图。</small></div>
+        )}<small>表情包当一句话看，不描述画面；图片会在有人问时连图一起给它看。</small></div>
         ${row.error ? `<p class="error">上次没看成：${esc(row.error)}</p>` : ""}
       </div></div>`,
     foot: `<button class="btn left" type="button" data-do="look-again" data-key="${esc(key)}" ${row.picture ? "" : "disabled"}>${icon("eye")}<span>重新看一遍</span></button>
@@ -1104,10 +1372,10 @@ function setPrompt(key, text, field = null) {
 
 const TABS = {
   overview: { load: () => Promise.all([loadOverview(), loadDecisions()]), render: renderOverview, rows: 8 },
-  decisions: { load: () => loadDecisions(), render: renderDecisions, rows: 12 },
-  chat: { load: () => loadChat(), render: renderChat, rows: 12 },
+  decisions: { load: () => loadDecisions(), render: renderDecisions, more: moreDecisions, rows: 12 },
+  chat: { load: () => loadChat(), render: () => renderChat(), more: moreChat, rows: 12 },
   memory: { load: () => loadMemory(), render: renderMemory, rows: 8 },
-  images: { load: () => loadImages(), render: renderImages, rows: 8 },
+  images: { load: () => loadImages(), render: renderImages, more: moreImages, rows: 8 },
   prompts: { load: () => loadSettings(), render: renderPrompts, rows: 10 },
   settings: { load: () => loadSettings(), render: renderSettings, rows: 10 },
 };
@@ -1170,11 +1438,7 @@ const actions = {
     state.kind = button.dataset.value;
     return show();
   },
-  "more-decisions": (button) =>
-    attempt(button, async () => {
-      await loadDecisions(true);
-      renderDecisions();
-    }),
+  more: (button) => loadMore(button.closest("[data-way]")),
   decision: (button) => attempt(null, () => openDecision(Number(button.dataset.id))),
   step: (button) => {
     const index = state.decisions.findIndex((item) => item.id === state.open);
@@ -1185,13 +1449,12 @@ const actions = {
   "close-dialog": () => $("dialog").close(),
   confirm: () => $("dialog").close("ok"),
   copy: (button) => copy(button.nextElementSibling.textContent),
-  "more-chat": (button) =>
-    attempt(button, async () => {
-      await loadChat(true);
-      renderChat({ keep: true });
-    }),
+  "to-end": () => {
+    const log = $("log");
+    log.scrollTo({ top: log.scrollHeight, behavior: "smooth" });
+  },
   forget: async (button) => {
-    const sure = await confirmDialog("从现在重新开始？", "之前的聊天不再给模型看，记住的事和聊天记录都还在，随时可以改回来。", "重新开始");
+    const sure = await confirmDialog("清空上下文？", "它不再看之前的聊天，也就不会照着以前的口气说话。聊天记录、记住的事和日记都留着，随时可以撤销。", "清空");
     if (sure) await setStart(button, false);
   },
   "remember-all": (button) => setStart(button, true),
@@ -1271,11 +1534,7 @@ const actions = {
     state.imagePage = 1;
     return show();
   },
-  "image-page": (button) => {
-    state.imagePage += Number(button.dataset.by);
-    return show().then(() => window.scrollTo(0, 0));
-  },
-  picture: (button) => attempt(null, () => openPicture(button.dataset.key)),
+  picture: (button) => attempt(button, () => openPicture(button.dataset.key)),
   "picture-kind": (button) => {
     for (const other of button.parentElement.children) other.setAttribute("aria-pressed", other === button);
   },
@@ -1402,7 +1661,6 @@ const SEARCHES = {
   "memory-search": (value) => (state.memoryQuery = value),
   "image-search": (value) => {
     state.imageQuery = value;
-    state.imagePage = 1;
   },
 };
 let searchTimer = null;
@@ -1535,37 +1793,78 @@ document.addEventListener(
 
 // ---- live ----
 
-// Keep the state label and the live pages fresh while someone watches.
-setInterval(async () => {
+// The letter below takes over when QQ has no picture for someone.
+document.addEventListener(
+  "error",
+  (event) => {
+    if (event.target.matches?.(".avatar img")) event.target.remove();
+  },
+  true,
+);
+
+// Load what changed, unless that would disturb someone who is doing something.
+let catching = false;
+async function catchUp() {
   const busy = document.hidden || document.querySelector("dialog[open]") || !$("mute-menu").hidden;
-  if (busy || view.classList.contains("loading")) return;
+  if (busy || catching || view.classList.contains("loading")) return;
+  catching = true;
   const mine = ticket;
-  const moved = () => mine !== ticket || document.querySelector("dialog[open]");
+  const current = () => mine === ticket && !document.querySelector("dialog[open]");
   try {
     await loadOverview();
-    if (moved()) return;
+    if (!current()) return;
     if (state.tab === "chat") {
-      const log = $("log");
-      // Only follow along at the end of the plain list; never pull it away.
-      const atEnd = log && log.scrollHeight - log.scrollTop - log.clientHeight < 60;
-      if (!atEnd || filtered() || state.chatLog.length > 80 || view.contains(document.activeElement)) return;
-      const before = JSON.stringify(state.chatLog);
-      await loadChat();
-      if (!moved() && JSON.stringify(state.chatLog) !== before) renderChat();
+      if (!filtered()) await refreshChat(current);
       return;
     }
-    if (!["overview", "decisions"].includes(state.tab)) return;
-    const newest = state.decisions[0];
-    if (state.decisions.length > 40 || view.contains(document.activeElement)) return;
-    await loadDecisions();
-    if (moved()) return;
-    const now = state.decisions[0];
-    if (state.tab === "overview" || now?.id !== newest?.id || now?.state !== newest?.state) TABS[state.tab].render();
+    if (!["overview", "decisions"].includes(state.tab) || view.contains(document.activeElement)) return;
+    const before = JSON.stringify(state.decisions);
+    await loadDecisions(true);
+    if (!current()) return;
+    if (state.tab === "overview") return void renderOverview();
+    if (JSON.stringify(state.decisions) === before) return;
+    const height = document.documentElement.scrollHeight;
+    renderDecisions();
+    // New ones come in on top; stay with what is being read.
+    if (scrollY > 200) scrollBy(0, document.documentElement.scrollHeight - height);
   } catch {
     // The next round tries again; the refresh button reports errors.
+  } finally {
+    catching = false;
   }
-}, 8000);
+}
+
+// The server says when something happens. Without that connection the page
+// still looks every few seconds.
+let retryIn = 2000;
+let catchUpTimer = null;
+function listen() {
+  const again = () => {
+    state.live = null;
+    setTimeout(listen, retryIn);
+    retryIn = Math.min(retryIn * 2, 60000);
+  };
+  const onMessage = ({ parsed }) => {
+    const news = parsed.changes !== state.live?.changes;
+    state.live = { ...parsed, at: performance.now() };
+    retryIn = 2000;
+    renderDoing();
+    if (news) catchUpTimer ??= setTimeout(() => {
+      catchUpTimer = null;
+      void catchUp();
+    }, 500);
+  };
+  try {
+    bridge.subscribeSSE("live", { onMessage, onClose: again, onError: again }).catch(again);
+  } catch {
+    again();
+  }
+}
+setInterval(renderDoingTime, 1000);
+setInterval(catchUp, 8000);
+document.addEventListener("visibilitychange", () => void catchUp());
 
 await bridge.ready();
 await attempt(null, () => Promise.all([loadOverview(), loadSettings()]));
 await show("overview", { fresh: true });
+listen();

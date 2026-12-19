@@ -126,6 +126,11 @@ class Store:
         with self.lock:
             return self.db.execute(sql, tuple(args)).fetchall()
 
+    @property
+    def changes(self) -> int:
+        """Grows with every change, so a watcher knows when to look again."""
+        return self.db.total_changes
+
     def _write(self, sql: str, args: Iterable[Any] = ()) -> int:
         with self.lock, self.db:
             return self.db.execute(sql, tuple(args)).rowcount

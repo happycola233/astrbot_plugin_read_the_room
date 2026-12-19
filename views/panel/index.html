@@ -10,9 +10,11 @@
     <svg width="0" height="0" style="position: absolute" aria-hidden="true">
       <defs>
         <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12h4l2.5-7 5 14 2.5-7h4" /></symbol>
-        <!-- i-bulb and i-chat are from Lucide (lucide.dev), ISC License, see LICENSE-Lucide. -->
+        <!-- i-bulb, i-chat and i-eraser are from Lucide (lucide.dev), ISC License, see LICENSE-Lucide. -->
         <symbol id="i-bulb" viewBox="0 0 24 24"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5M9 18h6M10 22h4" /></symbol>
         <symbol id="i-chat" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" /></symbol>
+        <symbol id="i-eraser" viewBox="0 0 24 24"><path d="M21 21H8a2 2 0 0 1-1.42-.587l-3.994-3.999a2 2 0 0 1 0-2.828l10-10a2 2 0 0 1 2.829 0l5.999 6a2 2 0 0 1 0 2.828L12.834 21M5.082 11.09l8.828 8.828" /></symbol>
+        <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6" /></symbol>
         <symbol id="i-person" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4" /><path d="M4.5 20.5c.8-4 3.7-6 7.5-6s6.7 2 7.5 6" /></symbol>
         <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5" /><circle cx="8.5" cy="10" r="1.5" /><path d="m4 17 5-4.5 3.5 3 3-2.5 5 4" /></symbol>
         <symbol id="i-smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" /><path d="M8.5 14.2c1 1.4 2.2 2 3.5 2s2.5-.6 3.5-2M9 9.8v.2M15 9.8v.2" /></symbol>
@@ -56,6 +58,9 @@
               <button type="button" role="menuitem" data-do="mute-for" data-minutes="480">安静 8 小时</button>
             </div>
           </div>
+          <button id="forget" class="btn" type="button" data-do="forget" title="之前的聊天不再给它看">
+            <svg class="ico"><use href="#i-eraser" /></svg><span>清空上下文</span>
+          </button>
           <button id="refresh" class="btn icon" type="button" data-do="refresh" title="刷新" aria-label="刷新">
             <svg class="ico"><use href="#i-refresh" /></svg>
           </button>

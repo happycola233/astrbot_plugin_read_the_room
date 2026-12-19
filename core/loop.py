@@ -134,6 +134,8 @@ class ChatLoop:
         self.run: Run | None = None
         self.carry: Run | None = None
         self.state = "idle"
+        # When that began.
+        self.since = time.monotonic()
         self.rest_until = 0.0
         self.closed = False
         self._changed = asyncio.Event()
@@ -212,6 +214,10 @@ class ChatLoop:
 
     # ---- internals ----
 
+    def _enter(self, state: str) -> None:
+        self.state = state
+        self.since = time.monotonic()
+
     @staticmethod
     def _release(items: list[Held], run: Run | None = None) -> None:
         for held in items:
@@ -277,7 +283,7 @@ class ChatLoop:
 
     async def _work(self) -> None:
         while self.pending and not self.closed:
-            self.state = "waiting"
+            self._enter("waiting")
             await self._settle()
             everything = list(self.pending)
             batch = [held for held in everything if not held.message.recalled]
@@ -288,7 +294,7 @@ class ChatLoop:
                 self.pending = []
                 self._release(everything)
                 continue
-            self.state = "deciding"
+            self._enter("deciding")
             had_call = carry is not None or any(held.called for held in batch)
             try:
                 decision = await self._decide(batch, carry)
@@ -312,7 +318,7 @@ class ChatLoop:
                 self._release(everything)
                 continue
             await self._reply(everything, decision, carry)
-        self.state = "idle"
+        self._enter("idle")
 
     async def _reply(
         self, batch: list[Held], decision: Decision, carry: Run | None
@@ -350,7 +356,7 @@ class ChatLoop:
             ),
         )
         self.run = run
-        self.state = "replying"
+        self._enter("replying")
         self._release([held for held in batch if held is not carrier])
         self._release([carrier], run)
         try:

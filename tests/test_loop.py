@@ -65,14 +65,14 @@ class Chat:
     async def next_run(self):
         """The next reply that is being written."""
         async with asyncio.timeout(5):
-            while not self.runs:
+            while not self.runs:  # noqa: ASYNC110
                 await asyncio.sleep(0.002)
         return self.runs.popleft()
 
     async def settled(self):
         """Wait until nothing is queued or written any more."""
         async with asyncio.timeout(5):
-            while self.loop.state != "idle" or self.loop.pending:
+            while self.loop.state != "idle" or self.loop.pending:  # noqa: ASYNC110
                 await asyncio.sleep(0.002)
         assert not self.errors
         return self

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import io
 import json
 import time
 from datetime import datetime, timedelta
@@ -14,8 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from astrbot.api import logger
 from astrbot.api.star import Context
-from astrbot.api.web import error_response, json_response, request
-from PIL import Image
+from astrbot.api.web import error_response, json_response, request, stream_response
 
 from .core import memory, prompts
 from .core.context import View, diary_text, gate_prompt, make_view, reply_prompt
@@ -29,8 +27,20 @@ from .core.vision import vision_prompt
 if TYPE_CHECKING:
     from .main import ReadTheRoom
 
-THUMB_SIDE = 220
 PAGE_MESSAGES = 80
+# Most previews in one answer.
+MAX_PREVIEWS = 12
+# A bigger original is not sent to the page; it gets the shrunk one.
+MAX_SHOWN = 8 * 1024 * 1024
+MIME = {
+    ".jpg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+# How often the page's open connection looks for news, and the longest silence.
+LIVE_SECONDS = 0.3
+HEARTBEAT_SECONDS = 15
 # A round of remembering reads at most this many messages.
 MAX_RANGE = 300
 MAX_VERSIONS = 10
@@ -67,6 +77,11 @@ def guarded(handler: Any) -> Any:
     return wrapper
 
 
+def data_url(data: bytes, suffix: str) -> str:
+    """A picture the page can show without another request."""
+    return f"data:{MIME[suffix]};base64,{base64.b64encode(data).decode()}"
+
+
 def effort_of(config: dict[str, Any]) -> str:
     """The thinking effort set in a model entry, wherever its provider keeps it."""
     extra = config.get("custom_extra_body") or {}
@@ -95,6 +110,7 @@ class Panel:
         self.store = plugin.store
         for path, handler, method, description in (
             ("overview", self.overview, "GET", "总览"),
+            ("live", self.live, "GET", "它正在做什么"),
             ("decisions", self.decisions, "GET", "决策记录"),
             ("decision", self.decision, "GET", "一次决策的完整请求"),
             ("messages", self.messages, "GET", "全部消息"),
@@ -104,6 +120,7 @@ class Panel:
             ("learn", self.learn, "POST", "立即整理记忆"),
             ("learning", self.learning, "GET", "上次整理记忆的完整请求"),
             ("images", self.images, "GET", "图片描述"),
+            ("pictures", self.pictures, "GET", "图片小图"),
             ("image", self.save_image, "POST", "改图片描述"),
             ("thumb", self.thumb, "GET", "图片大图"),
             ("settings", self.settings, "GET", "设置、提示词和人格"),
@@ -128,6 +145,55 @@ class Panel:
     def _chat_name(self, chat: str) -> str:
         return self.store.get_meta(f"name:{chat}")
 
+    # ---- right now ----
+
+    def _now(self) -> dict[str, Any]:
+        """What the bot is doing in every chat at this moment."""
+        chats = {}
+        for chat, loop in self.plugin.loops.items():
+            doing: dict[str, Any] = {"state": loop.state}
+            if loop.state == "replying" and (run := loop.run) is not None:
+                uids = list(dict.fromkeys(target.uid for target in run.targets))
+                calls = {
+                    member["uid"]: member["call"]
+                    for member in self.store.members(chat, uids)
+                }
+                names = {target.uid: target.name for target in run.targets}
+                doing |= {
+                    "to": [calls.get(uid) or clean_name(names[uid]) for uid in uids],
+                    "tool": run.data.get("tool", ""),
+                    "sending": run.sending,
+                    "redo": run.redo,
+                }
+            chats[chat] = doing
+        return {"chats": chats, "changes": self.store.changes}
+
+    @guarded
+    async def live(self) -> Any:
+        """Keep telling the page what the bot does and when to look again."""
+
+        async def events() -> Any:
+            shown, spoke = None, 0.0
+            while not self.plugin.closing:
+                now = self._now()
+                if now != shown:
+                    # Seconds and not a time of day: the two clocks may differ.
+                    ages = {
+                        chat: round(time.monotonic() - self.plugin.loops[chat].since, 1)
+                        for chat in now["chats"]
+                    }
+                    yield f"data: {json.dumps({**now, 'ages': ages})}\n\n"
+                    shown, spoke = now, time.monotonic()
+                elif time.monotonic() - spoke > HEARTBEAT_SECONDS:
+                    yield ": still here\n\n"
+                    spoke = time.monotonic()
+                await asyncio.sleep(LIVE_SECONDS)
+
+        # Proxies in front of the WebUI must not collect the events.
+        return stream_response(
+            events(), headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+        )
+
     # ---- overview ----
 
     @guarded
@@ -148,6 +214,7 @@ class Panel:
                 {
                     **row,
                     "name": self._chat_name(chat),
+                    "bot": self.store.get_meta(f"me:{chat}"),
                     "group": ":GroupMessage:" in chat,
                     "state": loop.state if loop is not None else "idle",
                     "muted": max(0, round(muted - now)),
@@ -281,7 +348,7 @@ class Panel:
         if day := self._text("day"):
             start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=zone())
             since, until = start.timestamp(), (start + timedelta(days=1)).timestamp()
-        total = None
+        total, more, newer = None, False, False
         if words or uid or kind or day:
             found, total = self.store.search(
                 chat,
@@ -294,8 +361,13 @@ class Panel:
                 page=page,
                 everything=True,
             )
+            more = len(found) == PAGE_MESSAGES
         elif last := self._number("to"):
-            found = self.store.numbered(chat, self._number("from"), last, MAX_RANGE)
+            first = self._number("from")
+            found = self.store.numbered(chat, first, last, MAX_RANGE)
+            newest = self.store.window(chat, limit=1, everything=True)
+            more = first > 1
+            newer = bool(found and newest and found[-1].no < newest[-1].no)
         else:
             found = self.store.window(
                 chat,
@@ -303,13 +375,15 @@ class Panel:
                 before_id=self._number("before"),
                 everything=True,
             )
+            more = len(found) == PAGE_MESSAGES
         bot = self.plugin.settings_of(chat).bot
         view = make_view(self.store, chat, bot, found)
         answer = {
-            "items": self._lines(chat, view),
+            "items": await asyncio.to_thread(self._lines, chat, view),
             "start": self.plugin.start_of(chat),
             "total": total,
-            "more": len(found) == PAGE_MESSAGES and not self._number("to"),
+            "more": more,
+            "newer": newer,
         }
         if page == 1 and not self._number("before"):
             calls = {member["uid"]: member["call"] for member in view.members}
@@ -358,7 +432,7 @@ class Panel:
                 "quote": line(view.quoted[message.reply_to], 60)
                 if message.reply_to in view.quoted
                 else None,
-                "images": [part.get("key") or "" for part in message.images()],
+                "images": [self._shape(part) for part in message.images()],
             }
             for message in view.messages
         ]
@@ -517,18 +591,22 @@ class Panel:
 
     # ---- pictures ----
 
-    @staticmethod
-    def _picture(path: str, side: int) -> str:
-        """A picture as a data URL, small enough for a list."""
-        file = Path(path) if path else None
-        if file is None or not file.is_file():
-            return ""
-        with Image.open(file) as image:
-            image = image.convert("RGB")
-            image.thumbnail((side, side))
-            buffer = io.BytesIO()
-            image.save(buffer, "JPEG", quality=78)
-        return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
+    def _shape(self, part: dict[str, Any]) -> dict[str, Any]:
+        """Which picture it is and how big, so the page can leave room for it."""
+        key = part.get("key") or ""
+        row = self.store.image(key) if key else None
+        return {
+            "key": key,
+            "sticker": bool(part.get("sticker")),
+            "size": self._size(row) if row is not None else None,
+        }
+
+    def _size(self, row: Any) -> tuple[int, int] | None:
+        try:
+            return self.plugin.captioner.files.size(row["key"], row["path"])
+        except OSError:
+            # A file the page cannot show either.
+            return None
 
     @guarded
     async def images(self) -> Any:
@@ -536,27 +614,49 @@ class Panel:
         items, total = self.store.list_images(
             query=self._text("q"), kind=self._text("kind"), page=self._number("page", 1)
         )
-        thumbs = await asyncio.gather(
-            *(
-                asyncio.to_thread(self._picture, item["path"], THUMB_SIDE)
-                for item in items
-            )
-        )
-        for item, thumb in zip(items, thumbs, strict=True):
+        for item in items:
             item.pop("path")
-            item["thumb"] = thumb
         return json_response({"items": items, "total": total})
 
     @guarded
+    async def pictures(self) -> Any:
+        """Small versions of some pictures, as data URLs by key."""
+        found = {}
+        for key in self._text("keys").split(",")[:MAX_PREVIEWS]:
+            row = self.store.image(key)
+            if row is None:
+                continue
+            try:
+                data = await asyncio.to_thread(
+                    self.plugin.captioner.files.preview,
+                    key,
+                    row["path"],
+                    bool(row["sticker"]),
+                )
+            except (OSError, ValueError, EOFError) as error:
+                logger.warning(f"Could not make a preview of {key[:8]}: {error}")
+                continue
+            if data:
+                found[key] = data_url(data, ".webp")
+        return json_response(found)
+
+    @guarded
     async def thumb(self) -> Any:
-        """One picture in full size."""
+        """One picture as it was sent, with its description."""
         row = self.store.image(self._text("key"))
         if row is None:
             return error_response("没有这张图", status_code=404)
-        picture = await asyncio.to_thread(self._picture, row["path"], 1024)
+        original = self.plugin.captioner.files.original(row["key"])
+        if original is not None and original.stat().st_size > MAX_SHOWN:
+            original = None
+        path = original or Path(row["path"])
+        data = await asyncio.to_thread(path.read_bytes) if path.is_file() else b""
         return json_response(
             {
-                "picture": picture,
+                "picture": data_url(data, path.suffix) if data else "",
+                "original": original is not None,
+                "size": self._size(row),
+                "bytes": len(data),
                 "caption": row["caption"],
                 "sticker": bool(row["sticker"]),
                 "error": row["error"],

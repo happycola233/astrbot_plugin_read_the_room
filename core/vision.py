@@ -3,21 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import io
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 
-from PIL import Image
-
 from . import prompts
+from .pictures import PictureFiles, image_key
 from .store import Store
 
-PHOTO_SIDE = 1024
-FRAME_SIDE = 320
-FRAMES = 4
 MAX_CAPTION = 260
 # A failed picture may be tried again after this long.
 RETRY_SECONDS = 600
@@ -27,56 +21,6 @@ CAPTION_NOISE = re.compile(
 )
 
 Describe = Callable[[str, Path, bool], Awaitable[str]]
-
-
-def image_key(data: bytes) -> str:
-    """Identity of a picture: the same file sent twice is described once."""
-    return hashlib.sha1(data).hexdigest()
-
-
-def prepare_image(data: bytes) -> tuple[bytes, bool]:
-    """Shrink a picture for the vision model.
-
-    Args:
-        data: The original file.
-
-    Returns:
-        JPEG bytes and whether the picture is animated. Animated pictures
-        become a strip of frames from left to right.
-    """
-
-    def flat(frame: Image.Image, side: int) -> Image.Image:
-        # Transparent stickers would otherwise turn black.
-        rgba = frame.convert("RGBA")
-        sheet = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        sheet.alpha_composite(rgba)
-        result = sheet.convert("RGB")
-        result.thumbnail((side, side))
-        return result
-
-    with Image.open(io.BytesIO(data)) as image:
-        count = getattr(image, "n_frames", 1)
-        if count > 1:
-            frames = []
-            for index in sorted(
-                {i * (count - 1) // (FRAMES - 1) for i in range(FRAMES)}
-            ):
-                image.seek(index)
-                frames.append(flat(image, FRAME_SIDE))
-            result = Image.new(
-                "RGB",
-                (sum(f.width for f in frames), max(f.height for f in frames)),
-                (255, 255, 255),
-            )
-            left = 0
-            for frame in frames:
-                result.paste(frame, (left, 0))
-                left += frame.width
-        else:
-            result = flat(image, PHOTO_SIDE)
-    buffer = io.BytesIO()
-    result.save(buffer, "JPEG", quality=85)
-    return buffer.getvalue(), count > 1
 
 
 def vision_prompt(
@@ -146,13 +90,12 @@ class Captioner:
         parallel: int = 3,
     ):
         self.store = store
-        self.folder = folder
+        self.files = PictureFiles(folder)
         self.describe = describe
         self.on_error = on_error
         self.limit = asyncio.Semaphore(parallel)
         self.running: dict[str, asyncio.Task] = {}
         self.failed_at: dict[str, float] = {}
-        folder.mkdir(parents=True, exist_ok=True)
 
     async def add(
         self,
@@ -177,12 +120,8 @@ class Captioner:
         """
         key = image_key(data)
         row = self.store.image(key)
-        path = Path(row["path"]) if row is not None and row["path"] else None
-        if path is None or not path.exists():
-            prepared, animated = await asyncio.to_thread(prepare_image, data)
-            # The name tells later retries that this is a strip of frames.
-            path = self.folder / f"{key}{'-a' if animated else ''}.jpg"
-            path.write_bytes(prepared)
+        shrunk = Path(row["path"]) if row is not None and row["path"] else None
+        path = await asyncio.to_thread(self.files.keep, key, data, shrunk)
         row = self.store.see_image(key, sticker=sticker, path=str(path), ts=ts)
         if caption and not row["caption"]:
             self.store.set_caption(key, clean_caption(caption))
@@ -242,22 +181,3 @@ class Captioner:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-
-    def trim(self, max_bytes: int) -> int:
-        """Delete the oldest picture files beyond a total size.
-
-        Descriptions are kept.
-
-        Returns:
-            How many files were deleted.
-        """
-        files = sorted(self.folder.glob("*.jpg"), key=lambda path: path.stat().st_mtime)
-        total = sum(path.stat().st_size for path in files)
-        removed = 0
-        for path in files:
-            if total <= max_bytes:
-                break
-            total -= path.stat().st_size
-            path.unlink(missing_ok=True)
-            removed += 1
-        return removed

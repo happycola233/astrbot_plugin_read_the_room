@@ -45,7 +45,9 @@ FACE_PATTERN = re.compile(
     + r")(?!\w)"
 )
 # A stray tag on a line of its own. Inside a sentence or in code it is meant.
-LINE_BREAK_PATTERN = re.compile(r"\n[ \t]*</br>[ \t]*(?=\n|$|[\[【])")
+LINE_BREAK_PATTERN = re.compile(
+    r"\n[ \t]*(?:</br>|\n[ \t]*<br ?/?>)[ \t]*(?=\n|$|[\[【])"
+)
 URL_PATTERN = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 # Blank lines in a short chat reply mean separate messages.
 SHORT_REPLY_CHARS = 200

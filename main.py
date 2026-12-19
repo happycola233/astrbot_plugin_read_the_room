@@ -54,7 +54,7 @@ from .core.loop import ChatLoop, Held, Run, Timing
 from .core.models import Decision, Message
 from .core.models import Reply as ParsedReply
 from .core.people import clean_name, find_members, name_index
-from .core.records import lookups, note_text
+from .core.records import lookups, note_text, tool_lookups
 from .core.render import day_key, use_zone
 from .core.reply import (
     SPLIT,
@@ -124,7 +124,7 @@ BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
     PLUGIN_NAME,
     "happycola233",
     "让机器人像群友一样聊天：看懂上下文和图片，自己判断什么时候开口，记得自己说过什么",
-    "1.0.0",
+    "1.0.1",
 )
 class ReadTheRoom(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -1049,7 +1049,13 @@ class ReadTheRoom(Star):
             # Between tool calls too, not only before the final answer.
             run.data["thinking"] = "\n\n".join(dict.fromkeys(thinking))
         run.data["lookups"] = list(
-            dict.fromkeys([*earlier, *run.data.get("lookups", [])])
+            dict.fromkeys(
+                [
+                    *earlier,
+                    *tool_lookups(run_context.messages),
+                    *run.data.get("lookups", []),
+                ]
+            )
         )
 
     @filter.on_decorating_result(priority=350)

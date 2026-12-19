@@ -6,7 +6,11 @@ import pytest
 from astrbot_plugin_read_the_room.core import memory
 from astrbot_plugin_read_the_room.core.context import load_view
 from astrbot_plugin_read_the_room.core.gate import is_trivial, parse_gate
-from astrbot_plugin_read_the_room.core.records import lookups
+from astrbot_plugin_read_the_room.core.records import (
+    lookups,
+    note_text,
+    tool_lookups,
+)
 from astrbot_plugin_read_the_room.core.segments import parse_segments
 from astrbot_plugin_read_the_room.core.settings import SCHEMA, Settings
 from astrbot_plugin_read_the_room.core.vision import clean_caption, parse_vision
@@ -178,6 +182,23 @@ def test_searches_are_noticed_for_every_provider():
     assert lookups(None) == lookups(object()) == []
 
 
+def test_the_note_says_what_was_looked_up_but_not_the_titles():
+    found = lookups(
+        None,
+        '<工具记录 说明="…">\nweb_search「云朵 1.2」→ 共 9 条：云朵 1.1 发布｜云朵\n'
+        "web_fetch https://example.com/a →「云朵 - 首页」\n</工具记录>\n是 1.2",
+    )
+    assert "云朵 1.1 发布" in found[0]
+    assert note_text(found).endswith("：搜了「云朵 1.2」；看了 https://example.com/a")
+    # A failed lookup must not count as proof.
+    failed = [
+        "web_search「天气」→ 失败：unavailable",
+        "web_fetch https://a.b → 没有拿到结果",
+    ]
+    assert note_text(failed) == "你当时查过：搜「天气」没成功；没打开 https://a.b"
+    assert note_text([]) == ""
+
+
 def test_phrases_work_with_every_name_of_the_bot():
     settings = Settings.read({"name": {"names": ["云朵", "朵朵"]}})
     assert settings.heard(settings.mute_on, "朵朵闭嘴！")
@@ -199,3 +220,25 @@ def test_broken_settings_fall_back_instead_of_crashing():
     for group in SCHEMA.values():
         for key, item in group["items"].items():
             assert "default" in item and "description" in item, key
+
+
+def test_pages_opened_with_a_function_tool_are_noted():
+    def call(number, name, **arguments):
+        function = {"name": name, "arguments": json.dumps(arguments)}
+        return {"id": f"c{number}", "function": function}
+
+    calls = [
+        call(1, "read_web_page", url="https://example.com/a"),
+        call(2, "read_web_page", url="https://example.com/b"),
+        call(3, "search_chat", keywords="云朵"),
+    ]
+    found = tool_lookups(
+        [
+            {"role": "assistant", "content": None, "tool_calls": calls},
+            {"role": "tool", "tool_call_id": "c1", "content": "《甲》 正文"},
+            {"role": "tool", "tool_call_id": "c2", "content": "没打开：网站返回了 403"},
+            {"role": "tool", "tool_call_id": "c3", "content": "没找到"},
+        ]
+    )
+    assert found == ["看了 https://example.com/a", "没打开 https://example.com/b"]
+    assert "看了" not in note_text(["web_fetch https://example.com/b", found[1]])

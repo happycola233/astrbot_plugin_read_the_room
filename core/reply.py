@@ -276,7 +276,7 @@ def limit_faces(text: str, previous: str) -> str:
 
 
 def split_quotes(
-    text: str, find: Callable[[int], str], default: str = "", plain: str = ""
+    text: str, find: Callable[[int], str], default: str = ""
 ) -> list[tuple[str, str]]:
     """Resolve the quote marker of every part of a reply.
 
@@ -284,8 +284,6 @@ def split_quotes(
         text: Reply text with ``[分段]`` and ``[#n]`` markers.
         find: Platform message ID for a running number, or an empty string.
         default: Message ID quoted by the first part when it has no marker.
-        plain: Message ID that needs no quote because it is obvious which
-            message is being answered.
 
     Returns:
         (quoted message ID or empty, part text) for every part.
@@ -295,8 +293,6 @@ def split_quotes(
     for index, piece in enumerate(text.split(SPLIT)):
         lead = QUOTE_PATTERN.match(piece)
         mid = find(int(lead.group(1))) if lead else ""
-        if mid and mid == plain:
-            mid = ""
         if not mid and index == 0:
             mid = default
         # Quoting the same message twice in a row looks odd.

@@ -97,7 +97,7 @@ def test_every_part_quotes_its_own_message():
     assert split_quotes("[#9]没有这条", lambda n: "", default="c") == [
         ("c", "没有这条")
     ]
-    assert split_quotes("[#3]就回你", lambda n: "a", plain="a") == [("", "就回你")]
+    assert split_quotes("[#3]就回你", lambda n: "a") == [("a", "就回你")]
 
 
 def test_parts_for_withdrawn_messages_are_dropped():

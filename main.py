@@ -124,7 +124,7 @@ BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
     PLUGIN_NAME,
     "happycola233",
     "让机器人像群友一样聊天：看懂上下文和图片，自己判断什么时候开口，记得自己说过什么",
-    "1.0.1",
+    "1.0.2",
 )
 class ReadTheRoom(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -898,9 +898,14 @@ class ReadTheRoom(Star):
         view = self._view(run.chat)
         targets = [message for message in view.messages if message.no in ids]
         targets = targets or run.targets
+        mine = next((m for m in reversed(view.messages) if m.is_self), None)
+        just_sent = mine is not None and any(
+            part.get("sticker") for part in mine.images()
+        )
+        offered = features.sticker and not just_sent
         hint = (
             prompts.HINT_STICKER
-            if features.sticker and random.random() * 100 < settings.stickers
+            if offered and random.random() * 100 < settings.stickers
             else ""
         )
         built = reply_prompt(

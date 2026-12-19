@@ -140,8 +140,10 @@ NOTE_NEWER = "它后面还有 {count} 条，聊天记录到 #{last} 为止，一
 NOTE_IMAGES = "{numbers} 里的图片原图附在后面，可以直接看。"
 NOTE_SEVERAL = "要回的不止一个人：每人一条，用 [分段] 隔开，开头带上 [#编号]。"
 NOTE_ADDED = "上面就是他到现在说的全部，一起看完再回。"
+# An offer, not an order: told to add one, some models do it every time.
 HINT_STICKER = (
-    "这次配一张表情包，代替小黄脸：最后写 [表情包:意思]。认真帮人解决问题时不用配。"
+    "这次可以发一张表情包：[表情包:意思]。它能替你说完的话就只发它，不写字；"
+    "和气氛不搭就别发。"
 )
 
 LOG_HEAD = "【群聊记录】"

@@ -37,7 +37,7 @@ from astrbot.core.utils.io import download_image_by_url
 from astrbot.core.utils.plugin_scope import current_plugin_id
 
 from . import qq
-from .core import memory, prompts
+from .core import forget, memory, prompts
 from .core.context import (
     WINDOW_STEP,
     View,
@@ -53,7 +53,7 @@ from .core.lookup import look_up
 from .core.loop import ChatLoop, Held, Run, Timing
 from .core.models import Decision, Message
 from .core.models import Reply as ParsedReply
-from .core.people import clean_name, find_members, identify, name_index
+from .core.people import clean_name, identify, name_index
 from .core.records import lookups, note_text, tool_lookups
 from .core.render import day_key, span_label, use_zone
 from .core.reply import (
@@ -112,6 +112,8 @@ MAX_IMAGE_BYTES = 500 * 1024 * 1024
 MEMORY_OVERLAP = 20
 LEARN_RETRY_SECONDS = 600
 LEARN_ATTEMPTS = 3
+# Tidied facts can be brought back on the page for this long.
+KEEP_DROPPED_SECONDS = 30 * 86400
 # Recalls of messages that are still being prepared, remembered this long.
 EARLY_RECALL_SECONDS = 300
 # Parts AstrBot adds to a request; the chat log already says all of it.
@@ -143,7 +145,7 @@ BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
     PLUGIN_NAME,
     "happycola233",
     "让机器人像群友一样聊天：看懂上下文和图片，自己判断什么时候开口，记得自己说过什么",
-    "1.4.2",
+    "1.5.0",
 )
 class ReadTheRoom(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -1594,11 +1596,108 @@ class ReadTheRoom(Star):
         settings = self.settings
         if not settings.memory or chat in self.learning:
             return
-        if time.time() - self.learn_failures.get(chat, (0, 0))[1] < LEARN_RETRY_SECONDS:
+        if self._tidy_due(chat):
+            self._spawn(self.tidy(chat))
+            return
+        if self._resting(chat):
             return
         last = int(self.store.get_meta(f"learned:{chat}", "0"))
         if self.store.count_after(chat, last) >= settings.memory_every:
             self._spawn(self.learn(chat))
+
+    def _resting(self, key: str) -> bool:
+        """Whether a round failed so recently that it is not tried again yet."""
+        return time.time() - self.learn_failures.get(key, (0, 0))[1] < (
+            LEARN_RETRY_SECONDS
+        )
+
+    def _gave_up(self, key: str) -> bool:
+        """Count a failed round; true when it is time to go on without it."""
+        failures = self.learn_failures.get(key, (0, 0))[0] + 1
+        done = failures >= LEARN_ATTEMPTS
+        self.learn_failures[key] = (0 if done else failures, time.time())
+        return done
+
+    def _keep_report(self, key: str, report: dict[str, Any]) -> None:
+        """Keep what a round read and wrote, for the page."""
+        if "prompt" in report:
+            self.store.set_meta(key, json.dumps(report, ensure_ascii=False))
+
+    def _tidy_due(self, chat: str) -> bool:
+        """Whether the memory of a chat has not been tidied today."""
+        last = float(self.store.get_meta(f"tidied:{chat}", "0"))
+        return day_key(last) != day_key(time.time()) and not self._resting(
+            f"tidy:{chat}"
+        )
+
+    async def tidy(self, chat: str, again: bool = False) -> dict[str, Any]:
+        """Go through everything remembered in a chat and let go of the rest.
+
+        Facts whose last day is over go without asking. The model is only
+        asked when there is something it has not seen.
+
+        Args:
+            chat: Chat ID.
+            again: Ask even when nothing is new.
+
+        Returns:
+            How many facts are gone and how many people changed, or an error text.
+        """
+        if chat in self.learning:
+            return {"error": "正在整理，等一下再试"}
+        self.learning.add(chat)
+        settings, now = self.settings_of(chat), time.time()
+        report: dict[str, Any] = {"ts": now}
+        dropped = people = 0
+        try:
+            self.store.trim_dropped(chat, now - KEEP_DROPPED_SECONDS)
+            for member in self.store.members(chat):
+                left, over = memory.split_expired(member["facts"], day_key(now))
+                if over:
+                    self.store.update_member(
+                        chat, member["uid"], facts=left, dropped=over
+                    )
+                    dropped, people = dropped + len(over), people + 1
+            members = self.store.members(chat)
+            since = float(self.store.get_meta(f"tidied:{chat}", "0"))
+            if again or memory.has_news(members, since):
+                asked = memory.tidy_prompt(
+                    members,
+                    settings.bot,
+                    day=day_key(now),
+                    since=since,
+                    texts=settings.texts,
+                )
+                if asked.facts:
+                    report.update(system=asked.system, prompt=asked.prompt)
+                    text, stats, thinking = await self._ask(
+                        "memory",
+                        settings.memory_model,
+                        system=asked.system,
+                        prompt=asked.prompt,
+                        timeout=MEMORY_TIMEOUT,
+                        chat=chat,
+                    )
+                    report.update(raw=text, thinking=thinking, stats=stats)
+                    learned = memory.parse_memory(text)
+                    gone, changed = memory.apply_tidy(
+                        self.store, chat, asked, learned, now
+                    )
+                    dropped, people = dropped + gone, people + changed
+            self.store.set_meta(f"tidied:{chat}", str(now))
+            self.learn_failures.pop(f"tidy:{chat}", None)
+            if dropped or people:
+                logger.info(f"[{chat}] Tidied the memory, {dropped} facts are gone")
+            return {"dropped": dropped, "people": people}
+        except Exception as error:
+            logger.warning(f"[{chat}] Tidying the memory failed: {error}")
+            report["error"] = str(error) or type(error).__name__
+            if self._gave_up(f"tidy:{chat}"):
+                self.store.set_meta(f"tidied:{chat}", str(now))
+            return {"error": report["error"]}
+        finally:
+            self.learning.discard(chat)
+            self._keep_report(f"tidying:{chat}", report)
 
     async def learn(self, chat: str) -> dict[str, Any]:
         """Read the messages since the last time and update the memory.
@@ -1659,19 +1758,13 @@ class ReadTheRoom(Star):
         except Exception as error:
             logger.warning(f"[{chat}] Updating the memory failed: {error}")
             report["error"] = str(error) or type(error).__name__
-            failures = self.learn_failures.get(chat, (0, 0))[0] + 1
-            if failures >= LEARN_ATTEMPTS and new:
+            if self._gave_up(chat) and new:
                 # Something in these messages keeps failing; go on without them.
                 self.store.set_meta(f"learned:{chat}", str(max(m.id for m in new)))
-                failures = 0
-            self.learn_failures[chat] = (failures, time.time())
             return {"error": report["error"]}
         finally:
             self.learning.discard(chat)
-            if "prompt" in report:
-                self.store.set_meta(
-                    f"learning:{chat}", json.dumps(report, ensure_ascii=False)
-                )
+            self._keep_report(f"learning:{chat}", report)
 
     # ---- tools for the model ----
 
@@ -1738,23 +1831,83 @@ class ReadTheRoom(Star):
         self.store.recall(chat, message.mid)
         return "撤回了。"
 
+    def _asker(self, event: AstrMessageEvent, number: int) -> str:
+        """Who told the bot to do something.
+
+        The model only points at a message; whose it is comes from QQ. So
+        "青柠说可以删" gives nobody the rights of 青柠.
+
+        Args:
+            event: The event that carries the reply.
+            number: The message the model says it was asked in.
+
+        Returns:
+            The QQ number, or an empty string when that is not certain.
+        """
+        run: Run | None = event.get_extra(RUN_KEY)
+        if run is None:
+            # A scheduled task speaks for nobody.
+            waking = isinstance(event, AgentWakeupEvent)
+            return "" if waking else str(event.get_sender_id())
+        senders = {target.no: target.uid for target in run.targets}
+        if number in senders:
+            return senders[number]
+        uids = set(senders.values())
+        return uids.pop() if len(uids) == 1 else ""
+
+    def _admins(self, chat: str) -> list[str]:
+        """QQ numbers of AstrBot's admins in a chat."""
+        return [str(uid) for uid in self.context.get_config(chat)["admins_id"]]
+
     @filter.llm_tool(name="remember")
-    async def remember_fact(self, event: AstrMessageEvent, person: str, fact: str):
-        """长期记住关于某个群友的一件事，包括他希望你怎么叫他。只在对方明确要你记住时用；平时聊到的事会自动记，不用管。
+    async def remember_fact(
+        self,
+        event: AstrMessageEvent,
+        person: str,
+        fact: str,
+        instead_of: str = "",
+        number: int = 0,
+    ):
+        """长期记住关于某个群友的一件事，包括他希望你怎么叫他。只在对方明确要你记住，或者说你记错了、告诉你对的是什么时用；平时聊到的事会自动记，不用管。
 
         Args:
             person(string): 关于谁，填名字或 QQ 号。
-            fact(string): 要记住的事，一句话。
+            fact(string): 要记住的事，一句话，只写对的，不用写「不是……」。
+            instead_of(string): 你记错了、情况变了时，填原来那条，照抄你记得的原文，会直接换成新的。只是新记一件事就留空。
+            number(number): 是哪条消息要你记的，填编号，就是聊天记录里 # 后面的数字。
         """
         chat = self.chat_of(event)
-        found = find_members(self.store.members(chat), str(person or ""))
-        fact = re.sub(r"\s+", " ", str(fact or "")).strip()[: memory.MAX_FACT_CHARS]
-        if len(found) != 1 or not fact:
-            return f"没法确定「{person}」是谁，没记上。"
-        facts = [item for item in found[0]["facts"] if item["text"] != fact]
-        facts.append({"text": fact, "ts": time.time(), "pinned": True})
-        self.store.update_member(chat, found[0]["uid"], facts=facts)
-        return "记住了。"
+        return forget.remember(
+            self.store,
+            chat,
+            self._asker(event, int(number or 0)),
+            str(person or ""),
+            str(fact or ""),
+            str(instead_of or ""),
+            self._admins(chat),
+        )
+
+    @filter.llm_tool(name="forget")
+    async def forget_fact(
+        self, event: AstrMessageEvent, person: str, facts: list[str], number: int = 0
+    ):
+        """忘掉记得的关于某个群友的事，马上生效。有人让你忘掉、删掉、别再记某件事，或者说你记错了、又没说对的是什么时用。说了对的是什么，就用 remember 换掉。只是嘴上说忘了没有用。忘掉以后就当没这回事，别再提那件事是什么。
+
+        Args:
+            person(string): 关于谁，填名字或 QQ 号。
+            facts(array[string]): 要忘掉的事，一条一句，照抄你记得的原文。不知道原文就给空列表，会把记着的都列出来，挑好了再来一次。
+            number(number): 是哪条消息要你忘的，填编号，就是聊天记录里 # 后面的数字。
+        """
+        chat = self.chat_of(event)
+        wanted = [facts] if isinstance(facts, str) else facts or []
+        return forget.forget(
+            self.store,
+            chat,
+            self._asker(event, int(number or 0)),
+            str(person or ""),
+            [str(text) for text in wanted if str(text).strip()],
+            self._admins(chat),
+        )
 
 
 def tokens(response: LLMResponse) -> dict[str, int]:

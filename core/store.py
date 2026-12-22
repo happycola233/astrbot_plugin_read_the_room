@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -95,8 +96,43 @@ MIGRATIONS = (
     );
     CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     """,
+    """
+    CREATE TABLE dropped(
+        id INTEGER PRIMARY KEY,
+        chat TEXT NOT NULL,
+        uid TEXT NOT NULL,
+        ts REAL NOT NULL,
+        why TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        fact TEXT NOT NULL
+    );
+    CREATE INDEX dropped_time ON dropped(chat, ts);
+    """,
 )
 MAX_NAMES = 5
+# Why a fact is gone: somebody asked for it in the chat or removed it on the
+# page, a round of remembering or the daily clean-up let go of it, its last day
+# is over, or there was no more room.
+ASKED, PAGE, LEARN, TIDY, EXPIRED, FULL = (
+    "asked",
+    "page",
+    "learn",
+    "tidy",
+    "expired",
+    "full",
+)
+# What people removed themselves is never remembered again.
+UNWANTED = (ASKED, PAGE)
+
+
+@dataclass(slots=True)
+class Dropped:
+    """A fact that is no longer remembered."""
+
+    fact: dict[str, Any]
+    why: str
+    # What the model gave as its reason.
+    note: str = ""
 
 
 class Store:
@@ -915,6 +951,7 @@ class Store:
         call: str | None = None,
         aliases: list[dict[str, Any]] | None = None,
         facts: list[dict[str, Any]] | None = None,
+        dropped: Iterable[Dropped] = (),
     ) -> None:
         """Change what is known about a member; parts left out stay as they are.
 
@@ -924,6 +961,8 @@ class Store:
             call: The name used for them everywhere.
             aliases: What else people call them, see ``core.people``.
             facts: Everything remembered about them.
+            dropped: The facts that are no longer among them, kept aside so
+                that they can be brought back.
         """
         changes: dict[str, Any] = {}
         if call is not None:
@@ -943,6 +982,68 @@ class Store:
                     f"UPDATE members SET {column}=? WHERE chat=? AND uid=?",
                     (value, chat, uid),
                 )
+            self.db.executemany(
+                "INSERT INTO dropped(chat, uid, ts, why, note, fact)"
+                " VALUES(?,?,?,?,?,?)",
+                [
+                    (
+                        chat,
+                        uid,
+                        time.time(),
+                        item.why,
+                        item.note,
+                        json.dumps(item.fact, ensure_ascii=False),
+                    )
+                    for item in dropped
+                ],
+            )
+
+    def chats_of(self, uid: str) -> list[str]:
+        """Every chat a person is known in, the liveliest first."""
+        rows = self._rows(
+            "SELECT chat FROM members WHERE uid=? ORDER BY last_ts DESC", (uid,)
+        )
+        return [row["chat"] for row in rows]
+
+    def groups_of(self, uid: str) -> list[str]:
+        """The groups a person is known in."""
+        return [chat for chat in self.chats_of(uid) if ":GroupMessage:" in chat]
+
+    def dropped(self, chat: str, limit: int = 200) -> list[dict[str, Any]]:
+        """Facts that were removed, the last one first."""
+        rows = self._rows(
+            "SELECT * FROM dropped WHERE chat=? ORDER BY ts DESC, id DESC LIMIT ?",
+            (chat, limit),
+        )
+        return [{**dict(row), "fact": json.loads(row["fact"])} for row in rows]
+
+    def unwanted(self, chat: str) -> dict[str, list[str]]:
+        """What people do not want to be remembered, by QQ number, newest first."""
+        found: dict[str, list[str]] = {}
+        for row in self._rows(
+            "SELECT uid, fact FROM dropped WHERE chat=?"
+            f" AND why IN ({','.join('?' * len(UNWANTED))}) ORDER BY ts DESC, id DESC",
+            (chat, *UNWANTED),
+        ):
+            text = json.loads(row["fact"])["text"]
+            if text not in (texts := found.setdefault(row["uid"], [])):
+                texts.append(text)
+        return found
+
+    def undrop(self, ids: Iterable[int]) -> None:
+        """Take facts off the list of removed ones."""
+        with self.lock, self.db:
+            self.db.executemany(
+                "DELETE FROM dropped WHERE id=?", [(number,) for number in ids]
+            )
+
+    def trim_dropped(self, chat: str, before: float) -> None:
+        """Finally delete what was tidied away long ago, not what people removed."""
+        self._write(
+            "DELETE FROM dropped WHERE chat=? AND ts<?"
+            f" AND why NOT IN ({','.join('?' * len(UNWANTED))})",
+            (chat, before, *UNWANTED),
+        )
 
     def set_diary(self, chat: str, day: str, text: str) -> None:
         """Write, or with empty text remove, the diary entry of a day."""

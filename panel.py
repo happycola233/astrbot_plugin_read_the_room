@@ -153,7 +153,10 @@ class Panel:
             ("member", self.save_member, "POST", "改群友的称呼和记忆"),
             ("diary", self.save_diary, "POST", "改日记"),
             ("learn", self.learn, "POST", "立即整理记忆"),
-            ("learning", self.learning, "GET", "上次整理记忆的完整请求"),
+            ("learning", self.learning, "GET", "上次整理或清理记忆的完整请求"),
+            ("tidy", self.tidy, "POST", "立即清理记忆"),
+            ("dropped", self.dropped, "GET", "最近删掉的记忆"),
+            ("restore", self.restore, "POST", "找回删掉的记忆"),
             ("images", self.images, "GET", "图片描述"),
             ("pictures", self.pictures, "GET", "图片小图"),
             ("faces", self.faces, "GET", "小黄脸的图"),
@@ -695,13 +698,56 @@ class Panel:
             }
         )
 
-    def _last_learning(self, chat: str) -> dict[str, Any]:
-        return json.loads(self.store.get_meta(f"learning:{chat}", "{}"))
+    def _last_learning(self, chat: str, kind: str = "learning") -> dict[str, Any]:
+        return json.loads(self.store.get_meta(f"{kind}:{chat}", "{}"))
 
     @guarded
     async def learning(self) -> Any:
         """What the last round of remembering read, and what came out of it."""
-        return json_response(self._last_learning(self._text("chat")))
+        kind = "tidying" if self._text("kind") == "tidying" else "learning"
+        return json_response(self._last_learning(self._text("chat"), kind))
+
+    @guarded
+    async def dropped(self) -> Any:
+        """Facts that were removed, by people or by themselves."""
+        chat = self._text("chat")
+        members = {member["uid"]: member for member in self.store.members(chat)}
+        items = [
+            {
+                **{key: row[key] for key in ("id", "uid", "ts", "why", "note")},
+                "text": row["fact"]["text"],
+                "label": member["call"] or clean_name(member["name"]),
+            }
+            for row in self.store.dropped(chat)
+            if (member := members.get(row["uid"]))
+        ]
+        last = self._last_learning(chat, "tidying")
+        return json_response(
+            {
+                "items": items,
+                "tidied": float(self.store.get_meta(f"tidied:{chat}", "0")),
+                "last": {key: last.get(key) for key in ("ts", "error")},
+            }
+        )
+
+    @guarded
+    async def restore(self) -> Any:
+        """Remember a removed fact again."""
+        payload = await request.json(default={})
+        chat, number = str(payload.get("chat") or ""), int(payload.get("id") or 0)
+        row = next(
+            (row for row in self.store.dropped(chat, 10000) if row["id"] == number),
+            None,
+        )
+        if row is None:
+            return error_response("这条已经不在了，刷新看看。")
+        member = self.store.members(chat, [row["uid"]])[0]
+        # A day that is over would take it away again at once.
+        fact = {key: value for key, value in row["fact"].items() if key != "until"}
+        if all(known["text"] != fact["text"] for known in member["facts"]):
+            self.store.update_member(chat, row["uid"], facts=[*member["facts"], fact])
+        memory.welcome_back(self.store, chat, row["uid"], fact["text"])
+        return json_response({"saved": True})
 
     @guarded
     async def save_member(self) -> Any:
@@ -748,15 +794,14 @@ class Panel:
             if alias["text"] not in (*wanted, call)
             and (alias.get("auto") or alias.get("off"))
         ]
-        stored = {fact["text"]: fact for fact in member["facts"]}
-        facts = []
-        for item in payload.get("facts") or []:
-            text = str(item.get("text") or "").strip()[: memory.MAX_FACT_CHARS * 2]
-            if text:
-                fact = dict(stored.get(text) or {"text": text, "ts": time.time()})
-                fact["pinned"] = bool(item.get("pinned"))
-                facts.append(fact)
-        self.store.update_member(chat, uid, call=call, aliases=aliases, facts=facts)
+        facts, dropped = memory.edit_facts(
+            member["facts"], payload.get("facts") or [], payload.get("seen")
+        )
+        self.store.update_member(
+            chat, uid, call=call, aliases=aliases, facts=facts, dropped=dropped
+        )
+        for fact in facts:
+            memory.welcome_back(self.store, chat, uid, fact["text"])
         for other, left in corrected.items():
             self.store.update_member(chat, other, aliases=left)
         return json_response(
@@ -787,6 +832,15 @@ class Panel:
         """Update the memory now."""
         payload = await request.json(default={})
         result = await self.plugin.learn(str(payload.get("chat") or ""))
+        if result.get("error"):
+            return error_response(result["error"])
+        return json_response(result)
+
+    @guarded
+    async def tidy(self) -> Any:
+        """Go through the memory now."""
+        payload = await request.json(default={})
+        result = await self.plugin.tidy(str(payload.get("chat") or ""), again=True)
         if result.get("error"):
             return error_response(result["error"])
         return json_response(result)
@@ -1079,6 +1133,13 @@ class Panel:
         learn = memory.memory_prompt(
             self.store, chat, recent, bot, day=day_key(time.time()), texts=texts
         )
+        tidy = memory.tidy_prompt(
+            self.store.members(chat),
+            bot,
+            day=day_key(time.time()),
+            since=float(self.store.get_meta(f"tidied:{chat}", "0")),
+            texts=texts,
+        )
         text = str(payload.get("persona") or (persona or {}).get("text") or "")
         return json_response(
             {
@@ -1094,7 +1155,12 @@ class Panel:
                     ["QQ 说是表情包的", vision_prompt(True, False, bot, texts)],
                     ["其他图片", vision_prompt(False, False, bot, texts)],
                 ],
-                "memory": [["整理规则", learn.system], ["材料", learn.prompt]],
+                "memory": [
+                    ["整理规则", learn.system],
+                    ["材料", learn.prompt],
+                    ["每天清理的规则", tidy.system],
+                    ["清理的材料", tidy.prompt],
+                ],
             }
         )
 

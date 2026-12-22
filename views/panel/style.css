@@ -109,6 +109,10 @@
   margin-left: auto;
 }
 
+.toolbar > .btn + .btn {
+  margin-left: 0;
+}
+
 .date {
   display: inline-flex;
   gap: 2px;
@@ -1980,6 +1984,13 @@ button.quote:hover .ico {
   padding: 2px 0;
 }
 
+.person li small {
+  margin-left: 6px;
+  color: var(--faint);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
 .person li .ico {
   width: 14px;
   height: 14px;
@@ -2648,6 +2659,27 @@ input[type="range"]::-moz-range-thumb {
 
 .facts small .link {
   font-size: inherit;
+}
+
+.gone {
+  margin-top: 8px;
+}
+
+.gone li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 14px;
+  align-items: center;
+  padding: 10px 0;
+}
+
+.gone li + li {
+  border-top: 1px solid var(--line);
+}
+
+.gone small {
+  color: var(--muted);
+  font-size: 13px;
 }
 
 .pin[aria-pressed="true"] {

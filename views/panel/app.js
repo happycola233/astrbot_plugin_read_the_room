@@ -1086,9 +1086,42 @@ const aliasHtml = (alias) =>
 function factSource(fact, link = (text) => text) {
   const range = ([first, last]) => link(`#${first} 到 #${last}`, first, last);
   const source = fact.from ? `，来自 ${range(fact.from)}` : "";
+  const until = fact.until ? `，${dayLabel(fact.until)}之后自动删掉` : "";
   return fact.first
-    ? `${dayName(fact.ts)}改写的${source}，最早来自 ${range(fact.first)}`
-    : `${dayName(fact.ts)}记的${source}`;
+    ? `${dayName(fact.ts)}改写的${source}，最早来自 ${range(fact.first)}${until}`
+    : `${dayName(fact.ts)}记的${source}${until}`;
+}
+
+// How a fact came to be removed.
+const GONE = {
+  asked: "有人让它忘掉",
+  page: "在这里删的",
+  learn: "整理时删的",
+  tidy: "清理时删的",
+  expired: "过期了",
+  full: "太多了，先去掉最早的",
+};
+
+async function openDropped() {
+  const { items, tidied, last } = await bridge.apiGet("dropped", { chat: state.chat });
+  const rows = items
+    .map(
+      (item) => `<li><div><p>${esc(item.text)}</p>
+        <small>${esc(item.label)} · ${dayName(item.ts)} ${clock(item.ts)} · ${GONE[item.why]}${item.note ? `：${esc(item.note)}` : ""}</small></div>
+        <button class="btn small" type="button" data-do="restore" data-id="${item.id}">${icon("undo")}<span>找回</span></button></li>`,
+    )
+    .join("");
+  const when = tidied ? `上次是${dayName(tidied)} ${clock(tidied)}` : "还没清理过";
+  const report = last.ts ? `，<button class="link" type="button" data-do="learning" data-kind="tidying">看它是怎么清理的</button>` : "";
+  openDialog({
+    title: "最近删掉的",
+    wide: true,
+    body: `<p class="fine">每天自动清理一次，去掉琐事、重复的和过期的，${when}${report}。自动删的留 30 天；人删的一直留着，免得它又记回来。</p>
+      ${last.error ? `<p class="error">上次清理失败了：${esc(last.error)}</p>` : ""}
+      ${rows ? `<ul class="gone">${rows}</ul>` : empty("还没删过什么", "删掉的记忆会放在这里，删错了可以找回。")}`,
+    foot: `<button class="btn subtle" type="button" data-do="close-dialog">关闭</button>
+      <button class="btn tonal" type="button" data-do="tidy">${icon("eraser")}<span>现在清理</span></button>`,
+  });
 }
 
 function renderMemory() {
@@ -1101,7 +1134,7 @@ function renderMemory() {
       const facts = member.facts
         .map(
           (fact) =>
-            `<li class="${fact.pinned ? "pinned" : ""}" title="${factSource(fact)}${fact.pinned ? "，已固定" : ""}">${fact.pinned ? icon("pin") : ""}<span>${highlight(fact.text, state.memoryQuery)}</span>${fact.from?.[1] ? messagesLink(icon("chat"), ...fact.from, "source") : ""}</li>`,
+            `<li class="${fact.pinned ? "pinned" : ""}" title="${factSource(fact)}${fact.pinned ? "，已固定" : ""}">${fact.pinned ? icon("pin") : ""}<span>${highlight(fact.text, state.memoryQuery)}${fact.until ? `<small>到 ${dayLabel(fact.until)}</small>` : ""}</span>${fact.from?.[1] ? messagesLink(icon("chat"), ...fact.from, "source") : ""}</li>`,
         )
         .join("");
       const nickname = member.nickname === member.label ? "" : `<span>昵称 ${highlight(member.nickname, state.memoryQuery)}</span>`;
@@ -1144,6 +1177,7 @@ function renderMemory() {
             }</button>`
           : ""
       }
+      <button class="btn" type="button" data-do="dropped">${icon("trash")}<span>最近删掉的</span></button>
       <button class="btn tonal" type="button" data-do="learn" ${learning || !waiting ? "disabled" : ""}>${icon("refresh")}<span>现在整理</span></button>
     </div>
     <div class="memory">
@@ -1152,7 +1186,7 @@ function renderMemory() {
     </div>`;
 }
 
-const factRow = (fact) => `<li><input type="text" value="${esc(fact.text)}" maxlength="120" aria-label="记住的事" />
+const factRow = (fact) => `<li data-was="${esc(fact.text)}"><input type="text" value="${esc(fact.text)}" maxlength="120" aria-label="记住的事" />
   <button class="btn icon subtle pin" type="button" data-do="pin" aria-pressed="${Boolean(fact.pinned)}" title="固定：整理记忆时不会改动它" aria-label="固定">${icon("pin")}</button>
   <button class="btn icon subtle" type="button" data-do="drop-fact" title="删掉" aria-label="删掉">${icon("trash")}</button>
   ${fact.ts ? `<small>${factSource(fact, messagesLink)}</small>` : ""}</li>`;
@@ -1170,7 +1204,7 @@ function editMember(uid) {
       <div class="field"><span>其他叫法</span>
         <div class="tags free" id="member-aliases">${member.aliases.map(aliasTag).join("")}<input type="text" placeholder="填好按回车" aria-label="其他叫法" /></div>
         <small>群里有人这么叫时，它知道说的是谁。听来的叫法不对就去掉，以后不会再学。</small></div>
-      <div class="field"><span>记住的事</span><ul class="facts" id="facts">${member.facts.map(factRow).join("")}</ul>
+      <div class="field"><span>记住的事</span><ul class="facts" id="facts" data-seen="${esc(JSON.stringify(member.facts.map((fact) => fact.text)))}">${member.facts.map(factRow).join("")}</ul>
         <button class="btn small" type="button" data-do="add-fact">${icon("plus")}<span>加一条</span></button></div></div>`,
     foot: `<button class="btn subtle" type="button" data-do="close-dialog">取消</button>
       <button class="btn primary" type="button" data-do="save-member" data-uid="${esc(uid)}">保存</button>`,
@@ -1625,13 +1659,29 @@ const actions = {
     }),
   learning: (button) =>
     attempt(button, async () => {
-      const last = await bridge.apiGet("learning", { chat: state.chat });
+      const tidying = button.dataset.kind === "tidying";
+      const last = await bridge.apiGet("learning", { chat: state.chat, kind: button.dataset.kind || "" });
       const error = last.error ? `<p class="error">${esc(last.error)}</p>` : "";
       openDialog({
-        title: `${dayName(last.ts)} ${clock(last.ts)} 的整理`,
+        title: `${dayName(last.ts)} ${clock(last.ts)} 的${tidying ? "清理" : "整理"}`,
         wide: true,
-        body: `<p class="fine">看了 ${messagesLink(`#${last.first} 到 #${last.last}`, last.first, last.last)}，下面是模型看到和写下的全部内容。</p>${error}${fold("整理规则", last.system)}${fold("材料", last.prompt)}${fold("它当时的思考", last.thinking)}${fold("模型原话", last.raw, true)}`,
+        body: `<p class="fine">${tidying ? "" : `看了 ${messagesLink(`#${last.first} 到 #${last.last}`, last.first, last.last)}，`}下面是模型看到和写下的全部内容。</p>${error}${fold(tidying ? "清理规则" : "整理规则", last.system)}${fold("材料", last.prompt)}${fold("它当时的思考", last.thinking)}${fold("模型原话", last.raw, true)}`,
       });
+    }),
+  dropped: (button) => attempt(button, openDropped),
+  restore: (button) =>
+    attempt(button, async () => {
+      await bridge.apiPost("restore", { chat: state.chat, id: Number(button.dataset.id) });
+      toast("找回来了");
+      await show();
+      await openDropped();
+    }),
+  tidy: (button) =>
+    attempt(button, async () => {
+      const result = await bridge.apiPost("tidy", { chat: state.chat });
+      toast(result.dropped ? `删了 ${result.dropped} 条` : result.people ? "改了几条，没有要删的" : "没有要清理的");
+      await show();
+      await openDropped();
     }),
   "edit-member": (button) => editMember(button.dataset.uid),
   "add-fact": () => {
@@ -1644,12 +1694,15 @@ const actions = {
     attempt(button, async () => {
       const facts = [...document.querySelectorAll("#facts li")].map((row) => ({
         text: row.querySelector("input").value,
+        was: row.dataset.was,
         pinned: row.querySelector(".pin").getAttribute("aria-pressed") === "true",
       }));
       const box = $("member-aliases");
       addTag(box.querySelector("input"));
       const aliases = [...box.querySelectorAll(".tag")].map((tag) => tag.dataset.text);
-      const saved = await bridge.apiPost("member", { chat: state.chat, uid: button.dataset.uid, call: $("member-call").value, aliases, facts });
+      const uid = button.dataset.uid;
+      const seen = JSON.parse($("facts").dataset.seen);
+      const saved = await bridge.apiPost("member", { chat: state.chat, uid, call: $("member-call").value, aliases, facts, seen });
       $("dialog").close();
       toast(saved.corrected.length ? `已保存，也从${saved.corrected.join("、")}名下去掉了这个叫法` : "已保存");
       await show();

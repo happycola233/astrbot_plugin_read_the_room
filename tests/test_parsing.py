@@ -116,14 +116,14 @@ def test_memory_edited_by_hand_meanwhile_is_not_mixed_up():
 
 
 def test_memory_neither_grows_without_end_nor_is_wiped_at_once():
-    store = knowing("固定的", *(f"事{n}" for n in range(memory.MAX_FACTS - 1)))
+    store = knowing("固定的", *(f"事{n}" for n in range(memory.CROWDED - 1)))
     facts = learn(store, {"new": {WANG: ["新事甲", "新事乙"]}})[WANG]
     # The pinned one is extra, or pinning many would leave nothing to learn.
-    assert len(facts) == memory.MAX_FACTS + 1
+    assert len(facts) == memory.CROWDED + 1
     assert facts[:2] == ["固定的", "事1"] and facts[-2:] == ["新事甲", "新事乙"]
-    everything = {str(n): "" for n in range(1, memory.MAX_FACTS + 1)}
+    everything = {str(n): "" for n in range(1, memory.CROWDED + 1)}
     left = learn(store, {"fix": {WANG: everything}})[WANG]
-    assert len(left) == memory.MAX_FACTS + 1 - memory.MAX_DROPS
+    assert len(left) == memory.CROWDED + 1 - memory.MAX_DROPS
 
 
 def test_memory_ignores_invented_people_and_reports_broken_answers():

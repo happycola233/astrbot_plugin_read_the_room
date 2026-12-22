@@ -1,22 +1,45 @@
-"""Learn who the group members are from the whole chat, not only from replies."""
+"""Learn who the group members are from the whole chat, not only from replies.
+
+A fact is a small dict:
+    {"text": "养猫", "ts": 1772424000.0, "from": [1, 99]}
+with "first" when it was reworded, "until" when it only matters up to a day,
+and "pinned" when only people may change or remove it.
+
+Remembering adds facts every so many messages; once a day all of them are
+looked through again, because what seemed worth keeping often is not.
+"""
 
 from __future__ import annotations
 
 import json
 import re
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any
 
 from . import prompts
 from .context import View
-from .people import clean_name, hear_names, mentioned, name_notes
-from .store import Store
+from .people import Member, clean_name, hear_names, mentioned, name_notes
+from .render import day_key
+from .store import EXPIRED, FULL, LEARN, PAGE, TIDY, Dropped, Store
 
 MAX_FACTS = 12
-MAX_FACT_CHARS = 60
+# Until the next clean-up decides what matters least there may be this many.
+CROWDED = 20
+# Room for a link; the model is told to be shorter.
+MAX_FACT_CHARS = 100
+MAX_EDIT_CHARS = 120
 # Deleting more than this about one person at once is more likely a mistake.
 MAX_DROPS = 3
+# So is a clean-up that wants to delete more than this share of everything. It
+# once misread the limit and threw out what matters.
+MOST_TIDIED = 0.6
+SOME_FACTS = 8
+# So many removed facts of one person are shown to the model as unwanted.
+MAX_UNWANTED = 10
+MAX_NOTE = 20
 
 
 @dataclass(slots=True)
@@ -30,14 +53,121 @@ class MemoryRequest:
 
 
 @dataclass(slots=True)
+class Wording:
+    """A fact as a model wrote it; an empty text deletes the one it is for."""
+
+    text: str
+    # The last day it matters, like 2026-03-02.
+    until: str = ""
+    # Why it is deleted.
+    why: str = ""
+
+
+@dataclass(slots=True)
 class Learned:
     """What a model wants to remember, everything by QQ number."""
 
-    new: dict[str, list[str]] = field(default_factory=dict)
-    # New wording by a fact's number; an empty one deletes the fact.
-    fixes: dict[str, dict[int, str]] = field(default_factory=dict)
+    new: dict[str, list[Wording]] = field(default_factory=dict)
+    # Changes by a fact's number.
+    fixes: dict[str, dict[int, Wording]] = field(default_factory=dict)
     names: dict[str, list[str]] = field(default_factory=dict)
     diary: str = ""
+
+
+def plain(text: str) -> str:
+    """A fact without what does not change its meaning, to compare it."""
+    return re.sub(r"[\W_]+", "", text).lower()
+
+
+def match_facts(facts: Iterable[dict[str, Any]], wanted: str) -> list[dict[str, Any]]:
+    """Facts somebody may mean, by their wording.
+
+    Args:
+        facts: The facts to choose from.
+        wanted: How the fact was called.
+
+    Returns:
+        The facts with this very text, else those that hold it or are part of it.
+    """
+    key = plain(wanted)
+    if len(key) < 2:
+        return []
+    known = [(plain(fact["text"]), fact) for fact in facts]
+    return [fact for text, fact in known if text == key] or [
+        fact for text, fact in known if text and (key in text or text in key)
+    ]
+
+
+def welcome_back(store: Store, chat: str, uid: str, text: str) -> None:
+    """Somebody wants a fact that was once removed, so it may be remembered."""
+    key = plain(text)
+    store.undrop(
+        row["id"]
+        for row in store.dropped(chat, 10000)
+        if row["uid"] == uid and plain(row["fact"]["text"]) in key
+    )
+
+
+def edit_facts(
+    stored: list[dict[str, Any]],
+    edited: list[dict[str, Any]],
+    seen: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[Dropped]]:
+    """Apply what was edited on the page to the facts about one person.
+
+    Args:
+        stored: The facts as they are now.
+        edited: The facts as the page sent them, each with its ``text``,
+            whether it is ``pinned`` and what it ``was`` before.
+        seen: The facts the page showed; all of them when left out.
+
+    Returns:
+        The facts to store, and those that were deleted.
+    """
+    known = {fact["text"]: fact for fact in stored}
+    shown = set(known) if seen is None else set(seen)
+    facts, used = {}, set()
+    for item in edited:
+        text = str(item.get("text") or "").strip()[:MAX_EDIT_CHARS]
+        was = str(item.get("was") or text)
+        if not text or (was == text and text in shown and text not in known):
+            # Emptied, or gone while the page was open and not touched there.
+            continue
+        fact = dict(known.get(was) or {})
+        used.add(was)
+        if fact.get("text") != text:
+            fact |= {"text": text, "ts": time.time()}
+        fact["pinned"] = bool(item.get("pinned"))
+        if fact["pinned"]:
+            # Pinned is for good.
+            fact.pop("until", None)
+        facts[text] = fact
+    left = [fact for text, fact in known.items() if text not in used]
+    # What was learned while the page was open is not for it to delete.
+    kept = {f["text"]: f for f in left if f["text"] not in shown}
+    gone = [Dropped(fact, PAGE) for fact in left if fact["text"] in shown]
+    return list({**facts, **kept}.values()), gone
+
+
+def split_expired(
+    facts: list[dict[str, Any]], today: str
+) -> tuple[list[dict[str, Any]], list[Dropped]]:
+    """Separate the facts whose last day is over; pinned ones have none."""
+    over = [
+        fact
+        for fact in facts
+        if fact.get("until") and fact["until"] < today and not fact.get("pinned")
+    ]
+    left = [fact for fact in facts if fact not in over]
+    return left, [Dropped(fact, EXPIRED) for fact in over]
+
+
+def _person(member: Member, label: str, lines: list[str]) -> str:
+    """Everything known about one person, as the model reads it."""
+    who = (
+        f"{label}（{'，'.join([f'QQ {member["uid"]}', *name_notes(member, label)])}）："
+    )
+    return "\n".join([who, *lines]) if lines else f"{who}（还没有）"
 
 
 def memory_prompt(
@@ -66,7 +196,7 @@ def memory_prompt(
     # somebody else's that looks similar.
     uids = {message.uid for message in view.messages if not message.is_self}
     uids |= mentioned(view.members, "\n".join(m.text() for m in view.messages))
-    numbered, known = {}, []
+    numbered, known, unwanted = {}, [], store.unwanted(chat)
     for member in sorted(view.members, key=lambda m: m["uid"]):
         uid, facts = member["uid"], member["facts"]
         if uid not in uids:
@@ -75,9 +205,9 @@ def memory_prompt(
         numbered[uid] = free
         lines = [f"  - {fact['text']}（固定）" for fact in facts if fact.get("pinned")]
         lines += [f"  {number}. {text}" for number, text in enumerate(free, 1)]
+        lines += [f"  × {text}" for text in unwanted.get(uid, [])[:MAX_UNWANTED]]
         label = view.log.labels.get(uid) or member["call"] or clean_name(member["name"])
-        who = f"{label}（{'，'.join([f'QQ {uid}', *name_notes(member, label)])}）："
-        known.append("\n".join([who, *lines]) if lines else f"{who}（还没有）")
+        known.append(_person(member, label, lines))
     entry = next((e["text"] for e in store.diary(chat, 7) if e["day"] == day), "")
     return MemoryRequest(
         system=prompts.MEMORY_SYSTEM.format(
@@ -90,6 +220,65 @@ def memory_prompt(
             log=view.log.lines(view.messages, view.quoted, limit=300),
         )
         + prompts.MEMORY_FORMAT.format(day=day, limit=MAX_FACTS),
+        facts=numbered,
+    )
+
+
+def has_news(members: Iterable[Member], since: float) -> bool:
+    """Whether there is anything the last clean-up has not looked at."""
+    return any(
+        fact.get("ts", 0) > since and not fact.get("pinned")
+        for member in members
+        for fact in member["facts"]
+    )
+
+
+def tidy_prompt(
+    members: Iterable[Member],
+    bot: str,
+    *,
+    day: str,
+    since: float,
+    texts: prompts.Texts = prompts.BUILTIN,
+) -> MemoryRequest:
+    """Put the daily clean-up together.
+
+    Args:
+        members: Everyone in the chat.
+        bot: The bot's name.
+        day: Today.
+        since: When the last clean-up was. What it left alone is marked, or
+            asking every day would wear the memory down bit by bit.
+        texts: The editable texts.
+
+    Returns:
+        The request.
+    """
+    numbered, known, crowded = {}, [], []
+    for member in sorted(members, key=lambda m: m["uid"]):
+        facts, label = member["facts"], member["call"] or clean_name(member["name"])
+        free = [fact for fact in facts if not fact.get("pinned")]
+        if not free:
+            continue
+        numbered[member["uid"]] = [fact["text"] for fact in free]
+        lines = [f"  - {fact['text']}（固定）" for fact in facts if fact.get("pinned")]
+        for number, fact in enumerate(free, 1):
+            notes = [f"{day_key(fact['ts'])} 记"] if fact.get("ts") else []
+            if fact.get("until"):
+                notes.append(f"到 {fact['until']} 自动删")
+            if fact.get("ts", 0) <= since:
+                notes.append("留过")
+            lines.append(f"  {number}. {fact['text']}（{'，'.join(notes)}）")
+        known.append(_person(member, label, lines))
+        if len(free) > MAX_FACTS:
+            crowded.append(f"{label}记了 {len(free)} 条，最多留 {MAX_FACTS} 条。")
+    return MemoryRequest(
+        system=prompts.TIDY_SYSTEM.format(
+            bot=bot, memory=prompts.own(texts, "memory", bot)
+        ),
+        prompt=prompts.TIDY_USER.format(day=day, known="\n".join(known) or "（没有）")
+        # Said to everybody, the limit makes models delete for no other reason.
+        + prompts.TIDY_FORMAT.format(crowded="".join(crowded)),
         facts=numbered,
     )
 
@@ -129,62 +318,116 @@ def parse_memory(text: str) -> Learned:
                 result[match.group()] = value
         return result
 
-    def texts(items: list[Any]) -> list[str]:
-        cleaned = dict.fromkeys(_clean(item)[:MAX_FACT_CHARS] for item in items)
-        return [item for item in cleaned if item]
+    def wording(value: Any) -> Wording:
+        """Models write a fact as a text, or as an object with its last day."""
+        until = ""
+        if isinstance(value, dict):
+            value, until = value.get("text"), str(value.get("until") or "").strip()
+            try:
+                until = date.fromisoformat(until).isoformat()
+            except ValueError:
+                until = ""
+        return Wording(_clean(value)[:MAX_FACT_CHARS], until)
 
-    fixes = {
-        uid: {
-            int(number): _clean(wording)[:MAX_FACT_CHARS]
-            for number, wording in changes.items()
-            if str(number).isdigit()
-        }
-        for uid, changes in by_person("fix", dict).items()
-    }
+    def wordings(items: list[Any]) -> list[Wording]:
+        found = {one.text: one for one in map(wording, items)}
+        return [one for text, one in found.items() if text]
+
+    def names(items: list[Any]) -> list[str]:
+        return [name for name in dict.fromkeys(map(_clean, items)) if name]
+
+    fixes: dict[str, dict[int, Wording]] = {}
+    for uid, changes in by_person("fix", dict).items():
+        for number, value in changes.items():
+            change = wording(value)
+            # Only an empty text deletes, not an object that makes no sense.
+            sound = change.text or change.until or isinstance(value, str)
+            if str(number).isdigit() and sound:
+                fixes.setdefault(uid, {})[int(number)] = change
+    for uid, reasons in by_person("drop", dict).items():
+        for number, reason in reasons.items():
+            if str(number).isdigit():
+                why = _clean(reason)[:MAX_NOTE]
+                fixes.setdefault(uid, {})[int(number)] = Wording("", why=why)
     return Learned(
-        new={uid: texts(items) for uid, items in by_person("new", list).items()},
+        new={uid: wordings(items) for uid, items in by_person("new", list).items()},
         fixes=fixes,
-        names={uid: texts(items) for uid, items in by_person("names", list).items()},
+        names={uid: names(items) for uid, items in by_person("names", list).items()},
         diary=_clean(data.get("diary")) if isinstance(data.get("diary"), str) else "",
     )
 
 
 def revise_facts(
     facts: list[dict[str, Any]],
-    changes: dict[str, str],
-    new: list[str],
-    source: tuple[int, int],
-) -> list[dict[str, Any]]:
+    changes: dict[str, Wording],
+    new: list[Wording] = (),
+    source: tuple[int, int] | None = None,
+    *,
+    now: float,
+    why: str = LEARN,
+    drops: int = MAX_DROPS,
+    room: int = CROWDED,
+) -> tuple[list[dict[str, Any]], list[Dropped]]:
     """Apply corrections and additions to what is stored about one person.
 
     Args:
         facts: Stored facts. Pinned ones always stay, word for word.
         changes: New wording by the present one; an empty one deletes the fact.
         new: Facts to add.
-        source: First and last number of the messages they come from.
+        source: First and last number of the messages they come from; without
+            it, reworded facts keep where they are from.
+        now: Current time.
+        why: Why facts are deleted, see ``core.store``.
+        drops: Most facts to delete because the model said so.
+        room: Most facts to keep besides the pinned ones.
 
     Returns:
-        The facts to store, at most ``MAX_FACTS`` besides the pinned ones.
+        The facts to store, and those that are gone.
     """
-    now, drops, result = time.time(), 0, []
+    result, gone = [], []
     for fact in facts:
-        wording = changes.get(fact["text"])
-        if fact.get("pinned") or wording is None:
+        change = changes.get(fact["text"])
+        if fact.get("pinned") or change is None:
             result.append(fact)
-        elif wording:
-            # Where it was first heard is still worth a look.
-            first = fact.get("first") or fact.get("from")
-            result.append({"text": wording, "ts": now, "from": source, "first": first})
-        elif drops < MAX_DROPS:
-            drops += 1
+        elif change.text:
+            fact = {**fact, "until": change.until or fact.get("until")}
+            if change.text != fact["text"]:
+                fact |= {"text": change.text, "ts": now}
+                if source is not None:
+                    # Where it was first heard is still worth a look.
+                    first = fact.get("first") or fact.get("from")
+                    fact |= {"from": source, "first": first}
+            result.append({key: value for key, value in fact.items() if value})
+        elif len(gone) < drops:
+            gone.append(Dropped(fact, why, change.why))
         else:
             result.append(fact)
-    result += [{"text": text, "ts": now, "from": source} for text in new]
+    for one in new:
+        fact = {"text": one.text, "ts": now, "from": source}
+        result.append({**fact, "until": one.until} if one.until else fact)
     result = list({fact["text"]: fact for fact in reversed(result)}.values())[::-1]
     # The oldest go first when there is no more room.
     free = [fact for fact in result if not fact.get("pinned")]
-    gone = free[: max(0, len(free) - MAX_FACTS)]
-    return [fact for fact in result if not any(fact is other for other in gone)]
+    crowded = free[: max(0, len(free) - room)]
+    gone += [Dropped(fact, FULL) for fact in crowded]
+    return [f for f in result if not any(f is other for other in crowded)], gone
+
+
+def _numbered(asked: MemoryRequest, learned: Learned, uid: str) -> dict[str, Wording]:
+    """A person's changes by the text of the fact.
+
+    Facts may have been edited since the model was asked, so numbers alone
+    could hit the wrong one.
+    """
+    shown, changes = asked.facts[uid], {}
+    for number, change in learned.fixes.get(uid, {}).items():
+        if 1 <= number <= len(shown):
+            text = shown[number - 1]
+            if change.until and not change.text:
+                # Only a last day was added.
+                change = Wording(text, change.until)
+            changes[text] = change
+    return changes
 
 
 def apply_memory(
@@ -211,26 +454,75 @@ def apply_memory(
         How many people changed.
     """
     changed = set()
-    members = store.members(chat)
+    members, unwanted = store.members(chat), store.unwanted(chat)
     for member in members:
         uid = member["uid"]
         if uid not in asked.facts:
             continue
-        # Facts may have been edited meanwhile, so go by their text.
-        shown = asked.facts[uid]
-        changes = {
-            shown[number - 1]: wording
-            for number, wording in learned.fixes.get(uid, {}).items()
-            if 1 <= number <= len(shown)
-        }
-        revised = revise_facts(
-            member["facts"], changes, learned.new.get(uid, []), source
+        never = [plain(text) for text in unwanted.get(uid, [])]
+
+        def welcome(one: Wording, never: list[str] = never) -> bool:
+            # The model is told as well, but must not get around it: "不爱喝茶"
+            # still speaks of the "爱喝茶" that should be forgotten.
+            return not any(text and text in plain(one.text) for text in never)
+
+        revised, gone = revise_facts(
+            member["facts"],
+            {
+                text: change
+                for text, change in _numbered(asked, learned, uid).items()
+                if welcome(change)
+            },
+            [one for one in learned.new.get(uid, []) if welcome(one)],
+            source,
+            now=time.time(),
         )
-        if [f["text"] for f in revised] != [f["text"] for f in member["facts"]]:
-            store.update_member(chat, uid, facts=revised)
+        if revised != member["facts"]:
+            store.update_member(chat, uid, facts=revised, dropped=gone)
             changed.add(uid)
     heard = hear_names(members, learned.names, view.messages, bot_names)
     for uid, aliases in heard.items():
         store.update_member(chat, uid, aliases=aliases)
         changed.add(uid)
     return len(changed)
+
+
+def apply_tidy(
+    store: Store, chat: str, asked: MemoryRequest, learned: Learned, now: float
+) -> tuple[int, int]:
+    """Store what is left after the daily clean-up.
+
+    Args:
+        store: The database.
+        chat: Chat ID.
+        asked: The request, for the numbers the model uses.
+        learned: The model's answer.
+        now: When the clean-up began.
+
+    Returns:
+        How many facts were deleted, and how many people changed.
+
+    Raises:
+        ValueError: The model wants to delete so much that it must be wrong.
+    """
+    changes = {uid: _numbered(asked, learned, uid) for uid in asked.facts}
+    total = sum(map(len, asked.facts.values()))
+    drops = sum(not one.text for fixes in changes.values() for one in fixes.values())
+    if total >= SOME_FACTS and drops > total * MOST_TIDIED:
+        raise ValueError(f"模型想从 {total} 条里删掉 {drops} 条，太多了，没有照做")
+    dropped = changed = 0
+    for member in store.members(chat, asked.facts):
+        free = sum(not fact.get("pinned") for fact in member["facts"])
+        revised, gone = revise_facts(
+            member["facts"],
+            changes[member["uid"]],
+            now=now,
+            why=TIDY,
+            # Most of what is known about somebody is hardly worthless.
+            drops=max(MAX_DROPS, free // 2),
+            room=MAX_FACTS,
+        )
+        if revised != member["facts"]:
+            store.update_member(chat, member["uid"], facts=revised, dropped=gone)
+            dropped, changed = dropped + len(gone), changed + 1
+    return dropped, changed

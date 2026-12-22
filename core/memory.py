@@ -57,8 +57,9 @@ class Wording:
     """A fact as a model wrote it; an empty text deletes the one it is for."""
 
     text: str
-    # The last day it matters, like 2026-03-02.
-    until: str = ""
+    # The last day it matters, like 2026-03-02; empty when it has none, None
+    # when nothing was said about it.
+    until: str | None = None
     # Why it is deleted.
     why: str = ""
 
@@ -201,10 +202,12 @@ def memory_prompt(
         uid, facts = member["uid"], member["facts"]
         if uid not in uids:
             continue
-        free = [fact["text"] for fact in facts if not fact.get("pinned")]
-        numbered[uid] = free
+        free = [fact for fact in facts if not fact.get("pinned")]
+        numbered[uid] = [fact["text"] for fact in free]
         lines = [f"  - {fact['text']}（固定）" for fact in facts if fact.get("pinned")]
-        lines += [f"  {number}. {text}" for number, text in enumerate(free, 1)]
+        for number, fact in enumerate(free, 1):
+            until = f"（到 {fact['until']} 自动删）" if fact.get("until") else ""
+            lines.append(f"  {number}. {fact['text']}{until}")
         lines += [f"  × {text}" for text in unwanted.get(uid, [])[:MAX_UNWANTED]]
         label = view.log.labels.get(uid) or member["call"] or clean_name(member["name"])
         known.append(_person(member, label, lines))
@@ -318,15 +321,20 @@ def parse_memory(text: str) -> Learned:
                 result[match.group()] = value
         return result
 
+    def last_day(value: Any) -> str | None:
+        """A day, an empty text for none, or None when it makes no sense."""
+        day = _clean(value)
+        try:
+            return date.fromisoformat(day).isoformat() if day else ""
+        except ValueError:
+            return None
+
     def wording(value: Any) -> Wording:
         """Models write a fact as a text, or as an object with its last day."""
-        until = ""
+        until = None
         if isinstance(value, dict):
-            value, until = value.get("text"), str(value.get("until") or "").strip()
-            try:
-                until = date.fromisoformat(until).isoformat()
-            except ValueError:
-                until = ""
+            until = last_day(value["until"]) if "until" in value else None
+            value = value.get("text")
         return Wording(_clean(value)[:MAX_FACT_CHARS], until)
 
     def wordings(items: list[Any]) -> list[Wording]:
@@ -341,13 +349,13 @@ def parse_memory(text: str) -> Learned:
         for number, value in changes.items():
             change = wording(value)
             # Only an empty text deletes, not an object that makes no sense.
-            sound = change.text or change.until or isinstance(value, str)
+            sound = change.text or change.until is not None or isinstance(value, str)
             if str(number).isdigit() and sound:
                 fixes.setdefault(uid, {})[int(number)] = change
     for uid, days in by_person("until", dict).items():
         for number, day in days.items():
-            until = wording({"until": day}).until
-            if str(number).isdigit() and until:
+            until = last_day(day)
+            if str(number).isdigit() and until is not None:
                 known = fixes.setdefault(uid, {})
                 known.setdefault(int(number), Wording("")).until = until
     for uid, reasons in by_person("drop", dict).items():
@@ -404,7 +412,7 @@ def revise_facts(
             fact = {
                 **fact,
                 "text": change.text,
-                "until": change.until or fact.get("until"),
+                "until": fact.get("until") if change.until is None else change.until,
             }
             result.append({key: value for key, value in fact.items() if value})
         elif len(gone) < drops:
@@ -432,8 +440,8 @@ def _numbered(asked: MemoryRequest, learned: Learned, uid: str) -> dict[str, Wor
     for number, change in learned.fixes.get(uid, {}).items():
         if 1 <= number <= len(shown):
             text = shown[number - 1]
-            if change.until and not change.text:
-                # Only a last day was added.
+            if change.until is not None and not change.text:
+                # Only its last day changes.
                 change = Wording(text, change.until)
             changes[text] = change
     return changes
@@ -501,8 +509,8 @@ def apply_tidy(
 ) -> tuple[int, int]:
     """Store what is left after the daily clean-up.
 
-    It deletes and sets last days, but never rewords: nothing new was said, so
-    a fact could only lose something.
+    It deletes, and sets a last day where there is none. It never rewords and
+    never moves a last day: nothing new was said that could be a reason to.
 
     Args:
         store: The database.
@@ -531,9 +539,11 @@ def apply_tidy(
     dropped = changed = 0
     for member in store.members(chat, asked.facts):
         free = sum(not fact.get("pinned") for fact in member["facts"])
+        dated = {fact["text"] for fact in member["facts"] if fact.get("until")}
+        fixes = changes[member["uid"]].items()
         revised, gone = revise_facts(
             member["facts"],
-            changes[member["uid"]],
+            {text: one for text, one in fixes if not (one.text and text in dated)},
             now=now,
             why=TIDY,
             # Most of what is known about somebody is hardly worthless.

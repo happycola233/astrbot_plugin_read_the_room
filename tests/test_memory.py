@@ -225,6 +225,49 @@ def test_facts_with_a_last_day_leave_on_their_own():
     )[0]
 
 
+def test_new_messages_can_correct_a_last_day():
+    store = knowing()
+    known = [
+        fact("要考数学", until="2026-03-04"),
+        fact("在画自己的角色", until="2026-03-20"),
+        fact("在搬家", until="2026-03-09"),
+        fact("在练琴", until="2026-03-30"),
+        fact("养猫"),
+    ]
+    store.update_member(CHAT, WANG, facts=known)
+    until = {WANG: {"1": "2026-04-10", "2": "", "3": "过几天", "5": None}}
+    asked = learn(store, until=until, fix={WANG: {"4": "每天练琴"}})
+    assert "1. 要考数学（到 2026-03-04 自动删）\n" in asked.prompt
+    assert "5. 养猫\n" in asked.prompt
+    facts = {f["text"]: f for f in store.members(CHAT, [WANG])[0]["facts"]}
+    assert {text: f.get("until") for text, f in facts.items()} == {
+        "要考数学": "2026-04-10",
+        "在画自己的角色": None,
+        # What makes no sense, or is not mentioned, changes nothing.
+        "在搬家": "2026-03-09",
+        "每天练琴": "2026-03-30",
+        "养猫": None,
+    }
+    # It is still the same fact, so nothing was removed and it is not new.
+    assert facts["要考数学"]["ts"] == 1.0
+    assert [row["fact"]["text"] for row in store.dropped(CHAT)] == ["在练琴"]
+    learn(store, fix={WANG: {"1": {"text": "考完数学了", "until": ""}}})
+    assert "until" not in store.members(CHAT, [WANG])[0]["facts"][0]
+
+
+def test_a_clean_up_leaves_a_last_day_as_it_is():
+    store = knowing()
+    known = [fact("要考数学", until="2026-03-04"), fact("养猫"), fact("在搬家")]
+    store.update_member(CHAT, WANG, facts=known)
+    tidy(store, until={WANG: {"1": "2026-04-10", "2": "", "3": "2026-03-09"}})
+    tidy(store, until={WANG: {"1": "", "3": ""}})
+    facts = store.members(CHAT, [WANG])[0]["facts"]
+    assert [f.get("until") for f in facts] == ["2026-03-04", None, "2026-03-09"]
+    # Deleting it is still possible.
+    tidy(store, drop={WANG: {"1": "考完了"}})
+    assert texts(store) == ["养猫", "在搬家"]
+
+
 def test_the_page_only_deletes_what_it_showed():
     stored = [fact("养猫"), fact("会修车"), fact("刚学到的")]
     edited = [

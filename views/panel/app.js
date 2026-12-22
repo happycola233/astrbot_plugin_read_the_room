@@ -26,7 +26,7 @@ import {
   toast,
 } from "./ui.js";
 import { withFaces } from "./faces.js";
-import { SPANS, board, peopleTable, personCard, watchGraph } from "./overview.js";
+import { SPANS, board, peopleTable, personCard, watchRing } from "./overview.js";
 
 const bridge = window.AstrBotPluginView;
 const view = $("view");
@@ -462,6 +462,12 @@ function spanText({ from, to, days, spoken }) {
   return `${dayName(from)}到${dayName(to)}${spoken < days ? `，${days} 天里有 ${spoken} 天有记录` : `，一共 ${days} 天`}`;
 }
 
+// On a phone fewer people fit into the ring.
+const phone = matchMedia("(max-width: 640px)");
+phone.addEventListener("change", () => {
+  if (state.tab === "overview" && state.statistics) renderOverview();
+});
+
 // Only cards that say something new are drawn again.
 const painted = new Map();
 function paint(name, html) {
@@ -480,6 +486,7 @@ function renderOverview() {
   const { tiles, cards } = board(state.statistics, state.words, {
     chat: state.chat,
     group: chat.group,
+    narrow: phone.matches,
     bot: { name: botName(), uid: chat.bot },
     latest: latest.map(decisionRow).join(""),
     thumb: (key) => `<i class="thumb" ${preview(key)}>${previewImage(key)}</i>`,
@@ -1775,7 +1782,7 @@ document.addEventListener("focusout", (event) => {
 });
 
 document.addEventListener("scroll", markSection, true);
-watchGraph(view);
+watchRing(view);
 
 // ---- live ----
 

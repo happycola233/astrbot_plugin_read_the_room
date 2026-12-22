@@ -317,99 +317,169 @@
 /* Who has to do with whom. */
 .bonds {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 320px;
-  gap: 12px 28px;
-  padding: 8px 22px 0;
+  grid-template-columns: minmax(0, 640px) minmax(260px, 1fr);
+  gap: 12px 40px;
+  align-items: center;
+  padding: 4px 22px 0;
 }
 
-.graph {
+/* Pictures grow with the drawing. */
+.ring {
   position: relative;
-  aspect-ratio: 100 / 60;
   width: 100%;
+  max-width: 640px;
+  margin: 0 auto;
+  container-type: inline-size;
 }
 
-.graph svg {
-  position: absolute;
-  inset: 0;
+.ring svg {
+  display: block;
   width: 100%;
   height: 100%;
-  overflow: visible;
 }
 
-.tie line {
-  stroke: var(--s1);
-  stroke-linecap: round;
-  vector-effect: non-scaling-stroke;
-  transition: opacity 0.16s;
+#ribbon stop {
+  stop-color: var(--s1);
 }
 
-/* Easier to point at than the line itself. */
-.tie .grip {
+#ribbon-bot stop {
+  stop-color: var(--s2);
+}
+
+.ring stop:first-child {
+  stop-opacity: 0.32;
+}
+
+.ribbon {
+  fill: url("#ribbon");
+  /* Thin ones would be hard to point at. */
   stroke: transparent;
-  stroke-width: 14px;
+  stroke-width: 6px;
+  opacity: var(--strong);
+  transition: opacity 0.2s;
 }
 
-.tie:hover line:first-child {
-  stroke: var(--ink);
+.ribbon.bot {
+  fill: url("#ribbon-bot");
+}
+
+.ribbon:hover {
+  opacity: 1;
+}
+
+.ring .track,
+.ring .arc {
+  fill: none;
+  stroke: var(--line);
+  stroke-width: 5px;
+  stroke-linecap: round;
+  transition: opacity 0.2s;
+}
+
+.ring .arc {
+  stroke: var(--s1);
+}
+
+.ring .arc.bot {
+  stroke: var(--s2);
 }
 
 .node {
   position: absolute;
-  display: grid;
-  justify-items: center;
-  width: 84px;
-  transform: translate(-50%, calc(var(--size) / -2));
-  transition: opacity 0.16s;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  border-radius: 99px;
+  transition: opacity 0.2s;
 }
 
 .node .avatar {
-  width: var(--size);
-  height: var(--size);
-  outline: 3px solid var(--card);
-}
-
-.node.bot .avatar {
-  outline-color: var(--s2);
-  outline-offset: 0;
+  width: var(--picture);
+  height: var(--picture);
 }
 
 .node span:last-child {
-  max-width: 100%;
-  margin-top: 2px;
-  padding: 0 5px;
+  max-width: 7em;
   overflow: hidden;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
-  background: color-mix(in srgb, var(--card) 78%, transparent);
-  border-radius: 6px;
 }
 
-.node:hover {
-  z-index: 2;
+.node.right {
+  transform: translate(calc(var(--picture) / -2), -50%);
 }
 
-.graph.focused .node:not(.on) {
-  opacity: 0.22;
+.node.left {
+  flex-direction: row-reverse;
+  transform: translate(calc(var(--picture) / 2 - 100%), -50%);
 }
 
-.graph.focused .tie:not(.on) line {
-  opacity: 0.05 !important;
+.node.up,
+.node.down {
+  flex-direction: column;
+  gap: 3px;
+  transform: translate(-50%, calc(var(--picture) / -2));
 }
 
+.node.up {
+  flex-direction: column-reverse;
+  transform: translate(-50%, calc(var(--picture) / 2 - 100%));
+}
+
+.ring.focused .ribbon:not(.on) {
+  opacity: 0.05;
+}
+
+.ring.focused .ribbon.on {
+  opacity: 0.95;
+}
+
+.ring.focused .node:not(.on),
+.ring.focused .arc:not(.on) {
+  opacity: 0.25;
+}
+
+/* As high as a full list, so nothing moves when it changes. */
 .pairs {
-  display: grid;
-  gap: 4px;
-  align-content: center;
+  max-width: 440px;
+  min-height: 440px;
+}
+
+.pairs h3 {
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
 }
 
 .pairs li {
   display: grid;
-  grid-template-columns: 56px minmax(0, 1fr);
-  gap: 12px;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 14px;
   align-items: center;
-  padding: 7px 0;
+  padding: 9px 0;
+}
+
+.meter {
+  display: block;
+  height: 4px;
+  margin-top: 6px;
+  overflow: hidden;
+  background: var(--line);
+  border-radius: 99px;
+}
+
+.meter i {
+  display: block;
+  height: 100%;
+  background: var(--s1);
+  border-radius: 99px;
+}
+
+.bot .meter i {
+  background: var(--s2);
 }
 
 .two {
@@ -2481,8 +2551,14 @@ input[type="range"]::-moz-range-thumb {
   }
 
   .pairs {
-    grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
-    gap: 0 20px;
+    max-width: none;
+    min-height: 0;
+  }
+
+  .pairs ol {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 0 28px;
   }
 }
 
@@ -2533,23 +2609,9 @@ input[type="range"]::-moz-range-thumb {
     padding-inline: 16px;
   }
 
-  .graph {
-    aspect-ratio: 100 / 88;
-  }
-
-  .graph .minor {
-    display: none;
-  }
-
-  .node {
-    --shrink: 0.78;
-    width: 66px;
-    transform: translate(-50%, calc(var(--size) * var(--shrink) / -2));
-  }
-
-  .node .avatar {
-    width: calc(var(--size) * var(--shrink));
-    height: calc(var(--size) * var(--shrink));
+  .node span:last-child {
+    max-width: 64px;
+    font-size: 11.5px;
   }
 
   .titles {

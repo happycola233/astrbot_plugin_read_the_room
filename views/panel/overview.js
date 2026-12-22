@@ -1,6 +1,7 @@
 // The overview: a chat in numbers. Every function returns the HTML of a card.
 import { amount, avatar, clock, dayLabel, dayName, empty, esc, icon, niceTop, percent, split } from "./ui.js";
 import { faceImage } from "./faces.js";
+import { layOut } from "./graph.js";
 
 export const SPANS = [
   ["today", "今天"],
@@ -35,9 +36,6 @@ const BONDS = [
 ];
 const RANKED = 8;
 const PAIRS = 6;
-const NODES = 16;
-// On a phone only so many people fit into the graph.
-const FEW_NODES = 10;
 const CLOUD = 48;
 
 const more = (action, text) =>
@@ -243,163 +241,84 @@ function moments({ moments: { busiest, silence }, diary }) {
 
 // ---- who has to do with whom ----
 
-// Where people stood last time, by chat, so nobody jumps around.
-const places = new Map();
-const WIDTH = 100;
-const HEIGHT = 60;
-
-// Stretch or shrink a layout until it fills its box.
-function fit(spots, axis, low, high) {
-  const values = spots.map((spot) => spot[axis]);
-  const [least, most] = [Math.min(...values), Math.max(...values)];
-  // A few people in the middle of the box look better than at its ends.
-  const scale = (high - low) / Math.max(most - least, (high - low) * 0.7);
-  for (const spot of spots) spot[axis] = (low + high) / 2 + (spot[axis] - (least + most) / 2) * scale;
+// One row for a pair: how much it is compared with the closest one, and what of.
+function pairRows(pairs, names, bot, uid) {
+  const most = pairs[0].weight;
+  return pairs
+    .slice(0, PAIRS)
+    .map((bond) => {
+      // For one person only the other one is news.
+      const shown = uid === undefined ? bond.between : bond.between.filter((one) => one !== uid);
+      return `<li${bond.between.includes("") ? ' class="bot"' : ""}><span class="two">${shown.map((one) => face(one, names, bot)).join("")}</span>
+        <div><b>${shown.map((one) => esc(names.get(one))).join(" 和 ")}</b><span>${kindsText(bond)}</span>
+        <i class="meter"><i style="width:${((bond.weight / most) * 100).toFixed(1)}%"></i></i></div></li>`;
+    })
+    .join("");
 }
 
-// Pull friends together and push everybody else apart.
-function arrange(chat, nodes, edges) {
-  const kept = places.get(chat) || new Map();
-  if (kept.size === nodes.length && nodes.every(({ uid }) => kept.has(uid))) return kept;
-  const spots = nodes.map(({ uid, size }, index) => {
-    const angle = index * 2.4;
-    const far = 6 + 6 * Math.sqrt(index);
-    const start = { x: WIDTH / 2 + far * Math.cos(angle) * 1.4, y: HEIGHT / 2 + far * Math.sin(angle) * 0.9 };
-    return { uid, radius: size / 13 + 1.6, ...(kept.get(uid) || start) };
-  });
-  const by = new Map(spots.map((spot) => [spot.uid, spot]));
-  const strongest = Math.max(1, ...edges.map((edge) => edge.weight));
-  const ideal = Math.sqrt((WIDTH * HEIGHT) / Math.max(1, spots.length)) * 0.95;
-  const rounds = kept.size ? 60 : 320;
-  for (let round = 0; round < rounds; round += 1) {
-    const heatNow = 4 * (1 - round / rounds) * (kept.size ? 0.25 : 1);
-    for (const spot of spots) {
-      spot.dx = (WIDTH / 2 - spot.x) * 0.12;
-      spot.dy = (HEIGHT / 2 - spot.y) * 0.3;
-    }
-    for (const [index, one] of spots.entries()) {
-      for (const other of spots.slice(index + 1)) {
-        const dx = one.x - other.x || 0.01;
-        const dy = one.y - other.y || 0.01;
-        const apart = Math.hypot(dx, dy);
-        const push = (ideal * ideal) / apart / apart;
-        one.dx += dx * push;
-        one.dy += dy * push;
-        other.dx -= dx * push;
-        other.dy -= dy * push;
-      }
-    }
-    for (const { between, weight } of edges) {
-      const [one, other] = between.map((uid) => by.get(uid));
-      const dx = one.x - other.x;
-      const dy = one.y - other.y;
-      const pull = (Math.hypot(dx, dy) / ideal) * (0.12 + 0.6 * Math.sqrt(weight / strongest));
-      one.dx -= dx * pull;
-      one.dy -= dy * pull;
-      other.dx += dx * pull;
-      other.dy += dy * pull;
-    }
-    for (const spot of spots) {
-      const length = Math.hypot(spot.dx, spot.dy) || 1;
-      spot.x += (spot.dx / length) * Math.min(length, heatNow);
-      spot.y += (spot.dy / length) * Math.min(length, heatNow);
-    }
-  }
-  fit(spots, "x", 7, WIDTH - 7);
-  fit(spots, "y", 6, HEIGHT - 9);
-  // Nobody stands on somebody else or half outside.
-  for (let round = 0; round < 40; round += 1) {
-    for (const [index, one] of spots.entries()) {
-      for (const other of spots.slice(index + 1)) {
-        const dx = one.x - other.x || 0.01;
-        // A name stands below each picture.
-        const dy = (one.y - other.y || 0.01) * 0.8;
-        const apart = Math.hypot(dx, dy);
-        const missing = one.radius + other.radius - apart;
-        if (missing <= 0) continue;
-        one.x += ((dx / apart) * missing) / 2;
-        one.y += ((dy / apart) * missing) / 2;
-        other.x -= ((dx / apart) * missing) / 2;
-        other.y -= ((dy / apart) * missing) / 2;
-      }
-    }
-    for (const spot of spots) {
-      spot.x = Math.min(WIDTH - 5, Math.max(5, spot.x));
-      spot.y = Math.min(HEIGHT - 7.5, Math.max(5, spot.y));
-    }
-  }
-  places.set(chat, new Map(spots.map(({ uid, x, y }) => [uid, { x, y }])));
-  return by;
-}
+// What the list next to the ring shows when one points at somebody.
+let listFor = () => "";
 
-function bonds(stats, { bot, chat }) {
+function bonds(stats, { bot, chat, narrow }) {
   const names = namesOf(stats, bot);
   const known = new Set(stats.people.map((person) => person.uid));
   const pairs = stats.bonds.filter((bond) => bond.between.every((uid) => known.has(uid)));
   if (pairs.length < 2) return `${head("谁和谁走得近")}${empty("还看不出来", "互相引用、@ 和接话多了，就会连成一张网。")}`;
-  // The ones with the strongest ties, not the ones who talk most to nobody.
-  const ties = new Map();
-  for (const { between, weight } of pairs) for (const uid of between) ties.set(uid, (ties.get(uid) || 0) + weight);
-  const strongest = Math.max(...ties.values());
-  const nodes = [...ties]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, NODES)
-    .map(([uid, weight]) => ({ uid, size: Math.round(30 + 26 * Math.sqrt(weight / strongest)) }));
-  const shown = new Map(nodes.map(({ uid }, index) => [uid, index]));
-  const edges = pairs.filter((bond) => bond.between.every((uid) => shown.has(uid)));
-  const spots = arrange(chat, nodes, edges);
-  const most = Math.max(...edges.map((edge) => edge.weight));
-  const minor = (...uids) => (uids.some((uid) => shown.get(uid) >= FEW_NODES) ? " minor" : "");
-  const lines = edges
+  const { width, height, picture, inner, people, ribbons } = layOut(pairs, `${chat} ${stats.span.name}`, narrow);
+  // Ribbons fade towards the middle, where they cross. The strong ones lie on top.
+  const fade = (id) =>
+    `<radialGradient id="${id}" gradientUnits="userSpaceOnUse" cx="${width / 2}" cy="${height / 2}" r="${inner}"><stop offset="0.1" /><stop offset="1" /></radialGradient>`;
+  const bands = ribbons
     .toReversed()
-    .map((edge) => {
-      const [one, other] = edge.between.map((uid) => spots.get(uid));
-      const strength = Math.sqrt(edge.weight / most);
-      const at = `x1="${one.x.toFixed(2)}" y1="${one.y.toFixed(2)}" x2="${other.x.toFixed(2)}" y2="${other.y.toFixed(2)}"`;
-      const tip = `${edge.between.map((uid) => names.get(uid)).join(" 和 ")}\n${kindsText(edge)}`;
-      return `<g class="tie${minor(...edge.between)}" data-between="${esc(edge.between.join(","))}" data-tip="${esc(tip)}">
-        <line ${at} style="stroke-width:${(1 + 6 * strength).toFixed(1)}px;opacity:${(0.16 + 0.5 * strength).toFixed(2)}" /><line ${at} class="grip" /></g>`;
+    .map(({ between, path, strength, ...bond }) => {
+      const tip = `${between.map((uid) => names.get(uid)).join(" 和 ")}\n${kindsText(bond)}`;
+      return `<path class="ribbon${between.includes("") ? " bot" : ""}" d="${path}" style="--strong:${(0.3 + 0.62 * strength).toFixed(2)}" data-between="${esc(between.join(","))}" data-tip="${esc(tip)}" />`;
     })
     .join("");
-  const people = nodes
-    .map(({ uid, size }) => {
-      const { x, y } = spots.get(uid);
-      return `<button type="button" class="node${uid ? "" : " bot"}${minor(uid)}" data-do="person" data-uid="${esc(uid)}" data-node="${esc(uid)}"
-        style="left:${x.toFixed(2)}%;top:${((y / HEIGHT) * 100).toFixed(2)}%;--size:${size}px">${face(uid, names, bot)}<span>${esc(names.get(uid))}</span></button>`;
-    })
+  const arcs = people
+    .map(({ uid, track, arc }) => `<path class="track" d="${track}" /><path class="arc${uid ? "" : " bot"}" d="${arc}" data-arc="${esc(uid)}" />`)
     .join("");
-  const list = pairs
-    .slice(0, PAIRS)
+  const pictures = people
     .map(
-      (bond) => `<li><span class="two">${bond.between.map((uid) => face(uid, names, bot)).join("")}</span>
-        <div><b>${bond.between.map((uid) => esc(names.get(uid))).join(" 和 ")}</b><span>${kindsText(bond)}</span></div></li>`,
+      ({ uid, x, y, side }) => `<button type="button" class="node ${side}" data-do="person" data-uid="${esc(uid)}" data-node="${esc(uid)}"
+        style="left:${x.toFixed(2)}%;top:${y.toFixed(2)}%">${face(uid, names, bot)}<span>${esc(names.get(uid))}</span></button>`,
     )
     .join("");
+  listFor = (uid) => {
+    const mine = uid === undefined ? pairs : pairs.filter((bond) => bond.between.includes(uid));
+    const title = uid === undefined ? "来往最多的" : `和${esc(names.get(uid))}来往最多的`;
+    return `<h3>${title}</h3><ol>${pairRows(mine, names, bot, uid)}</ol>`;
+  };
   return `${head("谁和谁走得近")}
     <div class="bonds">
-      <div class="graph" id="graph"><svg viewBox="0 0 ${WIDTH} ${HEIGHT}" preserveAspectRatio="none" aria-hidden="true">${lines}</svg>${people}</div>
-      <ol class="pairs">${list}</ol>
+      <div class="ring" id="ring" style="aspect-ratio:${width}/${height};--picture:${((picture / width) * 100).toFixed(3)}cqw">
+        <svg viewBox="0 0 ${width} ${height}" aria-hidden="true"><defs>${fade("ribbon")}${fade("ribbon-bot")}</defs>${bands}${arcs}</svg>${pictures}
+      </div>
+      <div class="pairs" id="pairs">${listFor()}</div>
     </div>
-    <p class="fine foot">线越粗，互相引用、@、戳和接话越多。点头像看这个人。</p>`;
+    <p class="fine foot">带子越宽，互相引用、@、戳和接话越多；橙色的是和${esc(bot.name)}的。${narrow ? "点头像看这个人。" : "指着头像只看这个人，点一下看详情。"}</p>`;
 }
 
-// Pointing at a person leaves only their own ties.
-export function watchGraph(root) {
+// Pointing at a person leaves only their own ribbons.
+export function watchRing(root) {
+  let shown;
   root.addEventListener("pointerover", (event) => {
-    const graph = root.querySelector("#graph");
-    if (!graph) return;
-    const node = event.target.closest?.("[data-node]");
-    graph.classList.toggle("focused", Boolean(node));
-    if (!node) return;
-    const uid = node.dataset.node;
+    const ring = root.querySelector("#ring");
+    if (!ring) return;
+    const uid = event.target.closest?.("[data-node]")?.dataset.node;
+    if (uid === shown && ring.classList.contains("focused") === (uid !== undefined)) return;
+    shown = uid;
+    ring.classList.toggle("focused", uid !== undefined);
     const near = new Set([uid]);
-    for (const tie of graph.querySelectorAll(".tie")) {
-      const between = tie.dataset.between.split(",");
+    for (const ribbon of ring.querySelectorAll(".ribbon")) {
+      const between = ribbon.dataset.between.split(",");
       const mine = between.includes(uid);
-      tie.classList.toggle("on", mine);
+      ribbon.classList.toggle("on", mine);
       if (mine) for (const one of between) near.add(one);
     }
-    for (const other of graph.querySelectorAll("[data-node]")) other.classList.toggle("on", near.has(other.dataset.node));
+    for (const node of ring.querySelectorAll("[data-node]")) node.classList.toggle("on", near.has(node.dataset.node));
+    for (const arc of ring.querySelectorAll("[data-arc]")) arc.classList.toggle("on", near.has(arc.dataset.arc));
+    root.querySelector("#pairs").innerHTML = listFor(uid);
   });
 }
 

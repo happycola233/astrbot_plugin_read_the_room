@@ -21,12 +21,14 @@ const TOOLS = {
   remember: "在记事情",
   qq_react: "在贴表情",
   qq_poke: "在戳人",
+  recall_message: "在撤回消息",
 };
 // What became of a decision: text and tone.
 const OUTCOMES = {
   writing: ["正在写", "busy"],
   quiet: ["没开口", "calm"],
   skip: ["没问", "calm"],
+  poked: ["戳了他一下", "calm"],
   silent: ["写之前想了想，没说", "calm"],
   redo: ["对方又补充了，这版没发", "calm"],
   recalled: ["对方撤回了，没发", "calm"],

@@ -52,6 +52,14 @@ class Held:
     rank: int = 0
     arrived: float = field(default_factory=time.monotonic)
 
+    @property
+    def personal(self) -> bool:
+        """Whether it is meant for the bot, so nobody should wait long for it.
+
+        A poke is, but unlike a call it may go without an answer.
+        """
+        return self.called or self.message.has("poke")
+
 
 @dataclass(eq=False, slots=True)
 class Run:
@@ -239,7 +247,7 @@ class ChatLoop:
     def _due(self) -> float:
         timing = self.timing()
         live = [held for held in self.pending if not held.message.recalled]
-        waiting_for = {held.message.uid for held in live if held.called}
+        waiting_for = {held.message.uid for held in live if held.personal}
         if self.carry is not None:
             waiting_for |= {target.uid for target in self.carry.targets}
         theirs = [h.arrived for h in self.pending if h.message.uid in waiting_for]

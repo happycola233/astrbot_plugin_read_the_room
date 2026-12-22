@@ -80,6 +80,8 @@ class Decision:
 
     reply: bool
     to: list[int] = field(default_factory=list)
+    # Instead of an answer: number of the message whose sender gets a poke.
+    poke: int = 0
     point: str = ""
     reason: str = ""
     # "called" when someone addressed the bot, "gate" when a model decided,
@@ -97,4 +99,6 @@ class Reply:
 
     text: str = ""
     sticker: str = ""
+    # QQ numbers of the people to poke.
+    pokes: list[str] = field(default_factory=list)
     silent: bool = False

@@ -122,6 +122,10 @@ WRITING_STICKER = (
     "[表情包:抱抱你]，程序会从你收藏的表情包里挑一张。放在最后，一次最多一张；"
     "表情包就能接住时，可以只写它，不写字。有人要你发表情包、动画表情，就用它。"
 )
+WRITING_POKE = (
+    "- [戳一戳:名字]：戳一下那个人，名字照抄聊天记录里的。逗他、叫他、打招呼时可以用，"
+    "别连着戳；可以只写它，不写字。有人要你戳谁，就用它，别只是嘴上说戳了。"
+)
 
 # The last user message: what to do right now.
 NOW_CALLED = """现在是 {time}。{people}在找你：
@@ -186,6 +190,11 @@ GATE_USER = """{people}{log}
 {status}
 现在输出 JSON。"""
 GATE_NEW_LABEL = "—— 下面是新消息 ——"
+# Only added when it happened, so the model does not think of poking all day.
+GATE_POKED = """新消息里有人戳了{bot}，就是逗一下或者叫一声。
+- 他刚问了什么、是在催你回，或者你正好有话想说：照常开口。
+- 刚戳回去过，或者被连着戳：不理他。
+- 别的时候，戳回去就好：{{"reply": false, "poke": 那条的编号, "reason": "为什么，10 字以内"}}"""
 
 # ---- describing pictures ----
 

@@ -64,6 +64,9 @@ COMPANIONS = (
     ("astrbot_plugin_claude_tool_record", "Claude 工具记录", "记下 Claude 搜过什么"),
     ("astrbot_plugin_expression_learner", "表达学习", "学群友的说话方式"),
 )
+# It pokes by itself, without knowing what is being talked about.
+POKER = "astrbot_plugin_better_qq_chat"
+POKER_SETTINGS = ("poke_back_enabled", "follow_poke_enabled")
 # Plugins that do the same job.
 TWICE = "它也会决定要不要回，一起开着会回两遍"
 RIVALS = (
@@ -293,6 +296,14 @@ class Panel:
             for key, label, why in RIVALS
             if self.plugin._star(key) is not None
         ]
+        other = self.plugin._star(POKER)
+        if other is not None and self.plugin.settings.pokes:
+            settings = getattr(other, "config", None) or {}
+            if any(settings.get(key) for key in POKER_SETTINGS):
+                problems.append(
+                    "「更好的QQ聊天交互」也会自己戳人，会戳两遍。"
+                    "把它的「被戳反戳」和「跟戳」关掉。"
+                )
         for model in self._models():
             if not model["found"]:
                 problems.append(

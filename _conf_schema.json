@@ -143,7 +143,7 @@
   },
   "extras": {
     "type": "object",
-    "description": "表情",
+    "description": "表情、戳一戳和撤回",
     "items": {
       "stickers": {
         "type": "int",
@@ -157,6 +157,18 @@
         "description": "小黄脸不连着用",
         "default": true,
         "hint": "一条回复最多一个 QQ 表情；上一条带了，这一条就不带。"
+      },
+      "pokes": {
+        "type": "bool",
+        "description": "戳一戳",
+        "default": true,
+        "hint": "被戳时自己决定不理、戳回去还是说一句，回复时也能戳人，同一个人 30 秒最多戳一次。关掉就只看得到谁戳了谁。别的插件也会戳人的话，把那边的关掉，免得戳两遍。"
+      },
+      "recall": {
+        "type": "bool",
+        "description": "允许撤回自己的消息",
+        "default": true,
+        "hint": "有人让它撤回，或者它发现自己刚说错了，可以撤回自己发的消息。QQ 一般只让撤回两分钟内的。别人的消息它撤不了。"
       }
     }
   },

@@ -36,6 +36,12 @@ def test_gate_answer_must_point_at_a_new_message():
         assert not parse_gate(text, {7, 8}).reply, text
 
 
+def test_only_somebody_who_poked_is_poked_back():
+    text = '{"reply": false, "poke": "#8", "reason": "逗回去"}'
+    assert parse_gate(text, {7, 8}, {8}).poke == 8
+    assert not parse_gate(text, {7, 8}, {7}).poke and not parse_gate(text, {7, 8}).poke
+
+
 def test_gate_answer_after_thinking_aloud_is_the_last_one():
     text = '先看 {"reply": true, "to": [7]}，不对。\n```json\n{"reply": false, "reason": "说过了"}\n```'
     answer = parse_gate(text, {7})

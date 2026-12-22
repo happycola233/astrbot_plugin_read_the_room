@@ -15,6 +15,7 @@ from .core.segments import forward_items, parse_segments
 
 ORIGINAL = "_read_the_room_original"
 NAME_TIMEOUT = 5
+POKE_TIMEOUT = 10
 SEND_ACTIONS = {
     "send_group_msg",
     "send_private_msg",
@@ -74,6 +75,25 @@ async def nickname(bot: Any, group_id: Any, uid: str) -> str:
         return ""
     info = info if isinstance(info, dict) else {}
     return str(info.get("card") or info.get("nickname") or "")
+
+
+async def poke(bot: Any, chat: str, uid: str) -> None:
+    """Poke somebody.
+
+    Args:
+        bot: The QQ connection.
+        chat: The chat it happens in.
+        uid: Who gets poked.
+
+    Raises:
+        Exception: When QQ refuses or does not answer.
+    """
+    _, kind, target = chat.split(":", 2)
+    if kind == "GroupMessage":
+        call = bot.call_action("group_poke", group_id=int(target), user_id=int(uid))
+    else:
+        call = bot.call_action("friend_poke", user_id=int(uid))
+    await asyncio.wait_for(call, POKE_TIMEOUT)
 
 
 def poke_part(raw: dict[str, Any], names: dict[str, str]) -> tuple[str, Part]:

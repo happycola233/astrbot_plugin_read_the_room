@@ -132,6 +132,10 @@ Claude 默认不返回思考内容。在模型条目的 `custom_extra_body` 里�
 | [Claude 工具记录](https://github.com/happycola233/astrbot_plugin_claude_tool_record) | 记下 Claude 用自带工具搜过、打开过什么，下一轮也看得到 |
 | [表达学习](https://github.com/happycola233/astrbot_plugin_expression_learner) | 学群友的说话方式 |
 
+戳一戳由本插件决定：有人戳它，它看着办，不理、戳回去或者说一句；回复时也能按名字戳人。别的插件也会自动戳人的话，把那边的关掉。装了「更好的QQ聊天交互」的，关掉它的「被戳反戳」「跟戳」和戳一戳提示，贴表情这些照用。
+
+它也能撤回自己发的消息：有人让它撤，或者它发现自己刚说错了。不想要就在设置里关掉「允许撤回自己的消息」。
+
 ## 配置
 
 | 配置项 | 默认 | 说明 |

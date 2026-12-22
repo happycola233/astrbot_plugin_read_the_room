@@ -15,6 +15,15 @@ SILENT_PATTERN = re.compile(r"[\[【]\s*不回\s*[\]】]")
 STICKER_PATTERN = re.compile(
     r"\s*[\[【]\s*表情包\s*[:：]\s*([^\[\]【】\n]{1,60})[\]】]\s*"
 )
+POKE_PATTERN = re.compile(
+    r"\s*[\[【]\s*戳一戳\s*[:：]\s*@?\s*([^\[\]【】\n]{1,40}?)\s*[\]】]\s*"
+)
+# The way pokes look in the log, copied by the model as a line of its own.
+LOG_POKE_PATTERN = re.compile(
+    r"^[ \t]*[（(]\s*(?:戳了戳|拍了拍|捏了捏|揉了揉|摸了摸)\s*([^（）()\n]{1,40}?)\s*[）)][ \t]*$",
+    re.M,
+)
+MAX_POKES = 2
 SPLIT = "[分段]"
 SPLIT_PATTERN = re.compile(r"\s*[\[【]\s*分段\s*[\]】]\s*")
 QUOTE_PATTERN = re.compile(
@@ -60,6 +69,7 @@ class Features:
     split: bool = True
     at: bool = True
     sticker: bool = True
+    poke: bool = True
 
 
 def writing_format(features: Features) -> str:
@@ -71,6 +81,8 @@ def writing_format(features: Features) -> str:
         lines.append(prompts.WRITING_AT)
     if features.sticker:
         lines.append(prompts.WRITING_STICKER)
+    if features.poke:
+        lines.append(prompts.WRITING_POKE)
     return "\n".join(lines)
 
 
@@ -186,13 +198,35 @@ def parse_reply(
     text = STICKER_PATTERN.sub(" ", text)
     text = LOG_NOTE_PATTERN.sub("", text)
 
-    def mention(match: re.Match) -> str:
-        name = match.group(1)
+    def number_of(name: str) -> str:
         uid = names.get(name) or (name if name.isdigit() else "")
         if not uid:
             # Nicknames are often shortened; accept the only one that fits.
             fits = {number for label, number in names.items() if name in label}
             uid = fits.pop() if len(fits) == 1 else ""
+        return uid
+
+    pokes: list[str] = []
+
+    def poke(match: re.Match) -> str:
+        name = match.group(1)
+        if match.re is LOG_POKE_PATTERN:
+            # The log goes on with where: "（捏了捏星屿的脸）".
+            starts = [label for label in names if name.startswith(label)]
+            name = max(starts, key=len, default=name)
+        if uid := number_of(name):
+            pokes.append(uid)
+        return " "
+
+    if features.poke:
+        text = POKE_PATTERN.sub(poke, text)
+        text = LOG_POKE_PATTERN.sub(poke, text)
+    else:
+        text = POKE_PATTERN.sub(" ", text)
+
+    def mention(match: re.Match) -> str:
+        name = match.group(1)
+        uid = number_of(name)
         if uid and features.at:
             return f"[@{uid}]"
         return f"@{name} " if not name.isdigit() else ""
@@ -227,6 +261,7 @@ def parse_reply(
     return Reply(
         text=SPLIT.join(pieces),
         sticker=stickers[0] if stickers and features.sticker else "",
+        pokes=list(dict.fromkeys(pokes))[:MAX_POKES],
     )
 
 

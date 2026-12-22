@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Container
 
 from . import prompts
 from .models import Decision, Message
@@ -115,6 +116,7 @@ def gate_user(
     new_from: int,
     status: str,
     people: str,
+    note: str = "",
 ) -> str:
     """The chat log with the undecided messages marked.
 
@@ -125,6 +127,7 @@ def gate_user(
         new_from: Number of the first undecided message.
         status: See ``gate_status``.
         people: Other names of the people in the log, one per line.
+        note: What else to mind this time.
     """
     return prompts.GATE_USER.format(
         people=f"{prompts.GATE_PEOPLE_HEAD}\n{people}\n\n" if people else "",
@@ -135,17 +138,19 @@ def gate_user(
             new_label=prompts.GATE_NEW_LABEL,
             limit=200,
         ),
-        status=status,
+        status=f"{status}\n{note}".strip(),
     )
 
 
-def parse_gate(text: str, allowed: set[int]) -> Decision:
+def parse_gate(text: str, allowed: set[int], pokes: Container[int] = ()) -> Decision:
     """Read the model's JSON answer.
 
     Args:
         text: The model's reply.
         allowed: Numbers of the messages that may be answered; a decision to
             speak must point at one of them.
+        pokes: Numbers of the messages that were pokes at the bot; only those
+            may be answered with a poke.
 
     Returns:
         The decision. Anything unreadable means staying quiet.
@@ -167,7 +172,9 @@ def parse_gate(text: str, allowed: set[int]) -> Decision:
     if isinstance(reply, str):
         reply = reply.strip().lower() in ("true", "yes", "1", "是")
     if not reply:
-        return Decision(False, reason=reason)
+        poke = re.search(r"\d+", str(data.get("poke") or ""))
+        number = int(poke.group()) if poke else 0
+        return Decision(False, poke=number if number in pokes else 0, reason=reason)
     raw = data.get("to")
     targets = []
     for item in raw if isinstance(raw, list) else [raw]:

@@ -87,6 +87,8 @@ class Settings:
     photos: int = 3
     stickers: int = 35
     limit_faces: bool = True
+    pokes: bool = True
+    recall: bool = True
     memory: bool = True
     memory_every: int = 100
     # The editable prompts, built-in where the user wrote nothing.

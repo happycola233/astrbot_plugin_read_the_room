@@ -175,6 +175,7 @@ def gate_prompt(
     new_from: int,
     joined: int,
     texts: prompts.Texts = prompts.BUILTIN,
+    poked: bool = False,
 ) -> tuple[str, str]:
     """System and user prompt that ask whether to speak.
 
@@ -185,6 +186,7 @@ def gate_prompt(
         new_from: Number of the first undecided message.
         joined: How often the bot joined in by itself in the last hour.
         texts: The editable texts.
+        poked: Whether somebody poked the bot and it may poke back.
 
     Returns:
         The two prompts.
@@ -198,6 +200,7 @@ def gate_prompt(
             new_from,
             gate_status(bot, view.messages, joined),
             people_text(view, [], facts=False),
+            prompts.GATE_POKED.format(bot=bot) if poked else "",
         ),
     )
 

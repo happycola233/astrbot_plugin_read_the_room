@@ -55,7 +55,7 @@ from .core.models import Decision, Message
 from .core.models import Reply as ParsedReply
 from .core.people import clean_name, find_members, identify, name_index
 from .core.records import lookups, note_text, tool_lookups
-from .core.render import day_key, use_zone
+from .core.render import day_key, span_label, use_zone
 from .core.reply import (
     SPLIT,
     Features,
@@ -100,6 +100,8 @@ REOPEN_SECONDS = 3 * 86400
 REOPEN_COUNT = 20
 # Pokes at the same person within this time are counted, not listed.
 POKE_SECONDS = 60
+# The bot pokes the same person at most this often.
+POKE_REST = 30
 DOWNLOAD_TIMEOUT = 20
 # The reply quotes its target once this many messages came in between.
 QUOTE_AFTER = 3
@@ -131,6 +133,7 @@ PERSONA_ERROR_EXTRA = "persona_custom_error_message"
 # Set by AstrBot's /reset and /new.
 RESET_EXTRA = "_clean_group_context_session"
 STICKER_TOOLS = ("search_meme", "send_meme")
+POKE_TOOLS = ("qq_poke",)
 # AstrBot's own ways to answer in groups: a bare "@bot", and joining in by chance.
 BUILTIN_STAR = "builtin_stars.astrbot.main"
 BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
@@ -140,7 +143,7 @@ BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
     PLUGIN_NAME,
     "happycola233",
     "让机器人像群友一样聊天：看懂上下文和图片，自己判断什么时候开口，记得自己说过什么",
-    "1.2.0",
+    "1.3.0",
 )
 class ReadTheRoom(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -164,6 +167,8 @@ class ReadTheRoom(Star):
         self.early_recalls: dict[tuple[str, str], tuple[float, str]] = {}
         self.tasks: set[asyncio.Task] = set()
         self.closing = False
+        # When somebody was last poked, by chat and QQ number.
+        self.poked: dict[tuple[str, str], float] = {}
         self.panel = Panel(self, context, PLUGIN_NAME)
         for platform in context.platform_manager.platform_insts:
             self._watch(platform)
@@ -300,7 +305,9 @@ class ReadTheRoom(Star):
             return
         self.recorder.attach(event.bot, event.get_platform_id())
         if raw["post_type"] != "message":
-            await self._note_notice(chat, raw, event.bot)
+            poke = await self._note_notice(chat, raw, event.bot)
+            if poke is not None and not poke.hidden and self.settings.pokes:
+                event.set_extra(MESSAGE_KEY, poke)
             return
         uid, self_id = str(event.get_sender_id()), str(event.get_self_id())
         if uid == self_id:
@@ -449,6 +456,9 @@ class ReadTheRoom(Star):
 
     def is_called(self, message: Message) -> bool:
         """Whether a message addresses the bot, so it must be answered."""
+        if message.has("poke"):
+            # That may also be answered with a poke, or not at all.
+            return False
         if ":FriendMessage:" in message.chat:
             return True
         if any(part.get("self") for part in message.parts):
@@ -469,15 +479,30 @@ class ReadTheRoom(Star):
         if name and self.store.get_meta(f"name:{chat}") != name:
             self.store.set_meta(f"name:{chat}", name)
 
-    async def _note_notice(self, chat: str, raw: dict[str, Any], bot: Any) -> None:
+    async def _note_notice(
+        self, chat: str, raw: dict[str, Any], bot: Any
+    ) -> Message | None:
+        """Store what a notice says.
+
+        Returns:
+            A poke the bot has to think about, if it was one.
+        """
         kind = raw.get("notice_type")
         if kind in ("group_recall", "friend_recall"):
             self._note_recall(chat, raw)
         elif raw.get("sub_type") == "poke":
-            await self._note_poke(chat, raw, bot)
+            return await self._note_poke(chat, raw, bot)
+        return None
 
-    async def _note_poke(self, chat: str, raw: dict[str, Any], bot: Any) -> None:
-        """Remember who poked whom, also when the bot did it."""
+    async def _note_poke(
+        self, chat: str, raw: dict[str, Any], bot: Any
+    ) -> Message | None:
+        """Remember who poked whom, also when the bot did it.
+
+        Returns:
+            The poke when it was meant for the bot. One that only adds to the
+            count of an earlier one is not reported again.
+        """
         me = str(raw.get("self_id") or "")
         names = {member["uid"]: member["name"] for member in self.store.members(chat)}
         uid, poke = qq.poke_part(raw, names)
@@ -505,8 +530,9 @@ class ReadTheRoom(Star):
         ):
             last.parts[0]["count"] += 1
             self.store.save_parts(last)
-            return
+            return None
         self.store.add(message)
+        return message if poke["self"] and not by_bot else None
 
     def _note_recall(self, chat: str, raw: dict[str, Any]) -> None:
         """Mark a withdrawn message, and stop whatever was about to answer it."""
@@ -751,9 +777,14 @@ class ReadTheRoom(Star):
                         await fill(item["parts"], depth + 1)
 
         await fill(message.parts, 1)
+        me = self.store.get_meta(f"me:{message.chat}")
+        shown = json.loads(self.store.get_meta(f"self:{message.chat}", "[]"))
+        names = [*self.settings.names, *shown]
+        bot_itself = {"uid": me, "name": None, "names": names}
+        members = [*self.store.members(message.chat), bot_itself]
         for part in message.parts:
-            identify(part.get("items") or [], self.store.members(message.chat))
-        qq.mark_forwarded(message.parts, self.store.get_meta(f"me:{message.chat}"))
+            identify(part.get("items") or [], members)
+        qq.mark_forwarded(message.parts, me)
         return opened
 
     async def _images_ready(
@@ -916,7 +947,8 @@ class ReadTheRoom(Star):
         view = self._view(chat, GATE_MESSAGES)
         numbers = {message.no for message in new}
         first = next((m.no for m in view.messages if m.no in numbers), new[0].no)
-        if is_trivial(new) and not just_spoke(view.messages, first):
+        pokes = {message.no for message in new if message.has("poke")}
+        if is_trivial(new) and not pokes and not just_spoke(view.messages, first):
             return Decision(False, reason="只有图、链接或语气词", source="skip")
         system, prompt = gate_prompt(
             view,
@@ -925,6 +957,7 @@ class ReadTheRoom(Star):
             new_from=first,
             joined=self.store.replies_since(chat, time.time() - 3600, "gate"),
             texts=await self.texts_of(chat, settings),
+            poked=bool(pokes),
         )
         data: dict[str, Any] = {"system": system, "log": prompt}
         try:
@@ -939,7 +972,7 @@ class ReadTheRoom(Star):
         except Exception as error:
             logger.warning(f"[{chat}] Deciding failed, staying quiet: {error}")
             return Decision(False, error=f"判断模型出错：{error}", data=data)
-        decision = parse_gate(text, numbers)
+        decision = parse_gate(text, numbers, pokes)
         decision.data = {**data, "raw": text, "thinking": thinking, "stats": stats}
         return decision
 
@@ -951,6 +984,10 @@ class ReadTheRoom(Star):
         stats["seen"] = [held.message.no for held in batch]
         if decision.reply:
             state = "writing"
+        elif decision.poke:
+            state = "poked"
+            back = next(held for held in batch if held.message.no == decision.poke)
+            self._spawn(self._poke(chat, back.payload.bot, back.message.uid))
         elif decision.source == "skip":
             state = "skip"
         else:
@@ -960,7 +997,9 @@ class ReadTheRoom(Star):
             source=decision.source,
             reply=decision.reply,
             state=state,
-            targets=decision.to or [held.message.no for held in batch][-3:],
+            targets=decision.to
+            or ([decision.poke] if decision.poke else [])
+            or [held.message.no for held in batch][-3:],
             point=decision.point,
             reason=decision.error or decision.reason,
             stats=stats,
@@ -979,7 +1018,25 @@ class ReadTheRoom(Star):
             at=True,
             sticker=self.settings.stickers > 0
             and self._star("astrbot_plugin_stealer") is not None,
+            poke=self.settings.pokes,
         )
+
+    async def _poke(self, chat: str, bot: Any, uid: str) -> bool:
+        """Poke somebody, unless that just happened.
+
+        Returns:
+            Whether QQ took it.
+        """
+        now = time.monotonic()
+        if now - self.poked.get((chat, uid), -POKE_REST) < POKE_REST:
+            return False
+        self.poked[chat, uid] = now
+        try:
+            await qq.poke(bot, chat, uid)
+        except Exception as error:
+            logger.warning(f"[{chat}] Could not poke: {error}")
+            return False
+        return True
 
     def _star(self, name: str) -> Any:
         """A running plugin's instance, or None."""
@@ -1062,9 +1119,16 @@ class ReadTheRoom(Star):
         ]
         req.audio_urls = []
         self._drop_redundant(req)
-        if features.sticker and req.func_tool is not None:
-            for name in STICKER_TOOLS:
-                req.func_tool.remove_tool(name)
+        # Stickers and pokes are written into the reply instead, which needs no
+        # second request.
+        spare = [
+            *(STICKER_TOOLS if features.sticker else ()),
+            *(POKE_TOOLS if features.poke else ()),
+            # Ours knows messages by number, the other needs them quoted.
+            "qq_recall" if settings.recall else "recall_message",
+        ]
+        for name in spare if req.func_tool is not None else ():
+            req.func_tool.remove_tool(name)
 
     async def _fill_wakeup(self, event: AgentWakeupEvent, req: ProviderRequest) -> None:
         """Let a scheduled task see the chat it will speak in."""
@@ -1250,13 +1314,13 @@ class ReadTheRoom(Star):
             run.data.setdefault("state", "silent")
             result.chain = []
             return
-        if not reply.text and reply.sticker and not others:
+        if not reply.text and (reply.sticker or reply.pokes) and not others:
             result.chain = []
-            if not await self._send_sticker(event, run, reply.sticker) and run.called:
+            if not await self._send_extras(event, run, reply) and run.called:
                 # Nothing fits the mood; being called still deserves a sign.
                 face = reply.sticker if reply.sticker in FACE_NAMES.values() else "汪汪"
                 result.chain = [Plain(f"/{face}")]
-            reply.sticker = ""
+            reply.sticker, reply.pokes = "", []
             return
         result.chain = [*self._chain(event, run, reply.text), *others]
 
@@ -1323,7 +1387,7 @@ class ReadTheRoom(Star):
 
     @filter.after_message_sent()
     async def follow_up(self, event: AstrMessageEvent):
-        """Send the sticker the model asked for, and follow /reset and /new.
+        """Send the sticker and pokes of a reply, and follow /reset and /new.
 
         Args:
             event: The event whose result was sent.
@@ -1333,9 +1397,27 @@ class ReadTheRoom(Star):
             return
         run: Run | None = event.get_extra(RUN_KEY)
         reply: ParsedReply | None = run.data.get("reply") if run is not None else None
-        if reply is not None and reply.sticker:
-            meaning, reply.sticker = reply.sticker, ""
-            await self._send_sticker(event, run, meaning)
+        if reply is not None and (reply.sticker or reply.pokes):
+            asked = ParsedReply(sticker=reply.sticker, pokes=reply.pokes)
+            reply.sticker, reply.pokes = "", []
+            await self._send_extras(event, run, asked)
+
+    async def _send_extras(
+        self, event: AstrMessageEvent, run: Run, reply: ParsedReply
+    ) -> bool:
+        """Send what comes with the words of a reply, or instead of them.
+
+        Returns:
+            Whether anything of it worked.
+        """
+        done = bool(reply.sticker) and await self._send_sticker(
+            event, run, reply.sticker
+        )
+        for uid in reply.pokes:
+            if await self._poke(run.chat, event.bot, uid):
+                run.data.setdefault("poked", []).append(uid)
+                done = True
+        return done
 
     async def _send_sticker(
         self, event: AstrMessageEvent, run: Run, meaning: str
@@ -1398,6 +1480,8 @@ class ReadTheRoom(Star):
         reply: ParsedReply | None = run.data.get("reply")
         if sent:
             state = "sent"
+        elif run.data.get("poked"):
+            state = "poked"
         elif run.data.get("state"):
             state = run.data["state"]
         elif event.is_stopped() or event.get_extra("agent_user_aborted"):
@@ -1419,6 +1503,10 @@ class ReadTheRoom(Star):
         if sent:
             view = make_view(self.store, run.chat, self.settings_of(run.chat).bot, sent)
             output = "\n".join(view.log.body(message) for message in sent)
+        elif state == "poked":
+            known = self.store.members(run.chat, run.data["poked"])
+            whom = "、".join(m["call"] or clean_name(m["name"]) for m in known)
+            output = f"（戳了戳{whom}）"
         try:
             self.store.update_decision(
                 run.decision.log,
@@ -1620,6 +1708,35 @@ class ReadTheRoom(Star):
             page=int(page or 1),
             now=time.time(),
         )
+
+    @filter.llm_tool(name="recall_message")
+    async def recall_message(self, event: AstrMessageEvent, number: int):
+        """撤回你自己发过的一条消息。有人让你撤回，或者你发现自己刚才说错了、发错了时用。别人只是笑你、逗你，不用撤。
+
+        Args:
+            number(number): 那条消息的编号，就是聊天记录里 # 后面的数字。只能是你自己发的。
+        """
+        chat, bot = self.chat_of(event), getattr(event, "bot", None)
+        if not self.settings.recall or bot is None:
+            return "没撤：撤回功能关着。"
+        message = self.store.by_no(chat, int(number or 0))
+        if message is None or not message.is_self or not message.mid:
+            return "没撤：这个编号不是你发的消息。"
+        if message.recalled:
+            return "这条已经撤回过了。"
+        try:
+            await asyncio.wait_for(
+                bot.call_action("delete_msg", message_id=int(message.mid)),
+                DOWNLOAD_TIMEOUT,
+            )
+        except Exception as error:
+            logger.warning(f"[{chat}] Could not withdraw #{message.no}: {error}")
+            age = span_label(time.time() - message.ts)
+            return (
+                f"没撤成，照实说就行。QQ 一般只让撤回两分钟内的，这条是 {age}前发的。"
+            )
+        self.store.recall(chat, message.mid)
+        return "撤回了。"
 
     @filter.llm_tool(name="remember")
     async def remember_fact(self, event: AstrMessageEvent, person: str, fact: str):

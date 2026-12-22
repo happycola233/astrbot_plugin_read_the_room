@@ -72,6 +72,19 @@ def test_mentions_reach_the_right_person():
     assert parse("发到 a@青柠b.com").text == "发到 a@青柠b.com"
 
 
+def test_people_are_poked_by_the_name_in_the_log():
+    label, uid = next(iter(PEOPLE.items()))
+    reply = parse(f"来了来了[戳一戳:{label}]")
+    assert (reply.text, reply.pokes) == ("来了来了", [uid])
+    # Copied from how pokes look in the log, there also with where.
+    reply = parse(f"（捏了捏{label}的脸）")
+    assert (reply.text, reply.pokes) == ("", [uid])
+    assert parse("（戳了戳手机）那条").pokes == []
+    reply = parse("看我的[戳一戳:没有这个人]")
+    assert (reply.text, reply.pokes) == ("看我的", [])
+    assert parse(f"来[戳一戳:{label}]", poke=False).pokes == []
+
+
 def test_sticker_is_taken_out_once():
     reply = parse("笑死 [表情包:笑哭][表情包：无语]")
     assert (reply.text, reply.sticker) == ("笑死", "笑哭")

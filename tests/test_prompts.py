@@ -29,7 +29,6 @@ def test_braces_in_a_rewritten_text_break_no_request():
         [said],
         features=Features(),
         now=NOON,
-        max_images=0,
         texts=texts,
     )
     gate, _ = gate_prompt(view, "云朵", level=5, new_from=1, joined=0, texts=texts)
@@ -41,6 +40,7 @@ def test_braces_in_a_rewritten_text_break_no_request():
         memory.system,
         vision_prompt(True, False, "云朵", texts),
         vision_prompt(False, True, "云朵", texts),
+        vision_prompt(False, False, "云朵", texts, shown=3, pieces=8),
     ):
         assert written in built
 

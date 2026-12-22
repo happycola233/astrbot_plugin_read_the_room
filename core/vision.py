@@ -9,22 +9,34 @@ from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 
 from . import prompts
-from .pictures import PictureFiles, image_key
+from .models import Attached
+from .pictures import PIECES, PictureFiles, image_key
 from .store import Store
 
 MAX_CAPTION = 260
 # A failed picture may be tried again after this long.
 RETRY_SECONDS = 600
+# So many failures in a row mean that describing does not work right now.
+OUT_OF_ORDER = 2
 # Formatting the models add around the answer.
 CAPTION_NOISE = re.compile(
     r"^\s*(?:(?:[-*#>]+|意思[：:]|图片[：:]|表情包[：:]|描述[：:]|这是一?[张幅个])\s*)+"
 )
 
+# A description inside the marker it has in the log.
+CAPTION_MARKER = re.compile(r"[\[【]\s*(?:图片|表情包)\s*[：:]\s*(.*?)\s*[\]】]")
+
 Describe = Callable[[str, Path, bool], Awaitable[str]]
 
 
 def vision_prompt(
-    sticker: bool, animated: bool, bot: str, texts: prompts.Texts = prompts.BUILTIN
+    sticker: bool,
+    animated: bool,
+    bot: str,
+    texts: prompts.Texts = prompts.BUILTIN,
+    *,
+    shown: int = 1,
+    pieces: int = 1,
 ) -> str:
     """The question asked about a picture.
 
@@ -34,10 +46,15 @@ def vision_prompt(
         animated: Whether the picture is a strip of frames.
         bot: The bot's name.
         texts: The editable texts.
+        shown: How many pieces of a long picture the model gets to see.
+        pieces: Into how many pieces the whole picture was cut.
     """
     template = prompts.VISION_STICKER if sticker else prompts.VISION_EITHER
+    note = prompts.VISION_ANIMATED if animated else ""
+    if pieces > 1:
+        note = prompts.VISION_LONG.format(shown=shown, pieces=pieces)
     return template.format(
-        animated=prompts.VISION_ANIMATED if animated else "",
+        note=note,
         sticker=prompts.own(texts, "sticker", bot),
         photo=prompts.own(texts, "photo", bot),
     )
@@ -61,11 +78,16 @@ def parse_vision(text: str, sticker: bool) -> tuple[bool, str]:
 
 
 def clean_caption(text: str) -> str:
-    """One tidy line from the vision model's answer."""
+    """One tidy line from a model's description."""
     text = re.sub(r"\s*\n\s*", " ", (text or "").strip())
+    if marker := CAPTION_MARKER.fullmatch(text):
+        text = marker.group(1)
     text = CAPTION_NOISE.sub("", text, count=1)
     # Square brackets would end the "[图片：…]" marker early.
-    text = text.replace("[", "「").replace("]", "」").strip(" 「」") if text else ""
+    text = text.replace("[", "「").replace("]", "」").strip()
+    if text.startswith("「") and text.find("」") == len(text) - 1:
+        # All of it is quoted.
+        text = text[1:-1]
     return text[:MAX_CAPTION]
 
 
@@ -96,6 +118,7 @@ class Captioner:
         self.limit = asyncio.Semaphore(parallel)
         self.running: dict[str, asyncio.Task] = {}
         self.failed_at: dict[str, float] = {}
+        self.catching_up: asyncio.Task | None = None
 
     async def add(
         self,
@@ -122,7 +145,9 @@ class Captioner:
         row = self.store.image(key)
         shrunk = Path(row["path"]) if row is not None and row["path"] else None
         path = await asyncio.to_thread(self.files.keep, key, data, shrunk)
-        row = self.store.see_image(key, sticker=sticker, path=str(path), ts=ts)
+        row = self.store.see_image(
+            key, sticker=sticker, path=str(path), ts=ts, look=look
+        )
         if caption and not row["caption"]:
             self.store.set_caption(key, clean_caption(caption))
         elif look and not row["caption"]:
@@ -155,12 +180,52 @@ class Captioner:
                     raise ValueError("模型没有写出描述")
             except Exception as error:
                 self.failed_at[key] = time.time()
-                self.store.set_caption(key, "", error=str(error)[:300])
-                self.on_error(f"图片 {key[:8]} 描述失败：{error}")
+                reason = str(error) or type(error).__name__
+                self.store.caption_failed(key, reason[:300])
+                self.on_error(f"图片 {key[:8]} 描述失败：{reason}")
                 return
         self.failed_at.pop(key, None)
         self.store.set_caption(key, caption)
         self.store.set_sticker(key, sticker)
+        if self.catching_up is None or self.catching_up.done():
+            self.catching_up = asyncio.create_task(self._catch_up())
+
+    async def _catch_up(self) -> None:
+        """Look at what was missed, now that describing works again.
+
+        One after the other, so that new pictures do not have to wait.
+        """
+        failures = 0
+        for key in self.store.undescribed():
+            task = self.request(key)
+            if task is None:
+                continue
+            await asyncio.wait([task])
+            failures = failures + 1 if key in self.failed_at else 0
+            if failures == OUT_OF_ORDER:
+                return
+
+    def attach(self, wanted: list[Attached]) -> list[Attached]:
+        """Find the files of pictures that go along with a request.
+
+        Args:
+            wanted: The pictures.
+
+        Returns:
+            Those that still have one.
+        """
+        found = []
+        for one in wanted:
+            row = self.store.image(one.picture.key)
+            if row is None or not Path(row["path"]).is_file():
+                continue
+            # Several long ones at once would only be a heap of pieces.
+            files, one.pieces = self.files.for_models(
+                one.picture.key, Path(row["path"]), PIECES if len(wanted) == 1 else 1
+            )
+            one.files = [str(path) for path in files]
+            found.append(one)
+        return found
 
     async def wait(self, keys: Iterable[str], timeout: float) -> None:
         """Give running descriptions a moment to finish."""
@@ -178,6 +243,8 @@ class Captioner:
     async def close(self) -> None:
         """Stop all running descriptions."""
         tasks = list(self.running.values())
+        if self.catching_up is not None:
+            tasks.append(self.catching_up)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

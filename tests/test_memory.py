@@ -230,4 +230,7 @@ def test_a_database_of_an_earlier_version_is_upgraded(tmp_path):
     store = Store(path)
     forget(store, CHAT, WANG, "青柠", ["养猫"], [])
     assert len(store.dropped(CHAT)) == 1 and texts(store) == []
+    store.see_image("k", sticker=False, path="", ts=0)
+    store.caption_failed("k", "broken")
+    assert store.undescribed() == ["k"]
     store.close()

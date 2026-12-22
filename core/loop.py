@@ -5,6 +5,7 @@ answers it. One reply runs at a time. Messages that arrive while a reply is
 being written stay queued, so nobody who calls the bot is forgotten. When the
 person being answered adds something before the reply is out, it is written
 again, once. When they take their message back, nothing answers it any more.
+Whoever it just talked with need not wait for a lull to be heard again.
 """
 
 from __future__ import annotations
@@ -28,6 +29,10 @@ class Timing:
     # After someone calls the bot, wait for them to finish typing.
     called_wait: float = 3.0
     called_max: float = 10.0
+    # The same for somebody it just answered, who does not have to call again.
+    follow_wait: float = 4.0
+    # So long after the answer they are still talking with each other.
+    follow_seconds: float = 120.0
     # Otherwise wait for a lull before deciding, but not forever.
     quiet_wait: float = 8.0
     quiet_max: float = 30.0
@@ -47,6 +52,8 @@ class Held:
     called: bool
     future: asyncio.Future
     payload: Any = None
+    # Called only by its name. Maybe they are just talking about the bot.
+    named: bool = False
     # Lower ranks are preferred as the event that carries the reply, so tools
     # run with the rights of the least privileged person being answered.
     rank: int = 0
@@ -145,6 +152,8 @@ class ChatLoop:
         # When that began.
         self.since = time.monotonic()
         self.rest_until = 0.0
+        # Until when somebody counts as talking with the bot, by QQ number.
+        self.talking: dict[str, float] = {}
         self.closed = False
         self._changed = asyncio.Event()
         self._task: asyncio.Task | None = None
@@ -211,6 +220,11 @@ class ChatLoop:
         run.sending = True
         return True
 
+    def answered(self, run: Run) -> None:
+        """Note that a message of a reply went out."""
+        until = time.monotonic() + self.timing().follow_seconds
+        self.talking |= {target.uid: until for target in run.targets}
+
     async def close(self) -> None:
         """Let every held message go without a reply."""
         self.closed = True
@@ -258,7 +272,16 @@ class ChatLoop:
         due = min(
             live[-1].arrived + timing.quiet_wait, live[0].arrived + timing.quiet_max
         )
-        return max(due, self.rest_until)
+        due = max(due, self.rest_until)
+        now = time.monotonic()
+        follows = [
+            held.arrived for held in live if self.talking.get(held.message.uid, 0) > now
+        ]
+        if follows:
+            due = min(
+                due, follows[-1] + timing.follow_wait, follows[0] + timing.called_max
+            )
+        return due
 
     async def _settle(self) -> None:
         while (delay := self._due() - time.monotonic()) > 0:
@@ -280,13 +303,18 @@ class ChatLoop:
         uids |= {held.message.uid for held in called}
         theirs = [held for held in batch if held.called or held.message.uid in uids]
         extra = [held for held in theirs if not held.called][-MAX_EXTRA:]
+        # What was owed an answer before still is.
+        unsure = carry.decision.optional if carry and carry.called else bool(called)
+        optional = unsure and all(held.named for held in called)
+        reason = "有人提到它" if optional else "有人在叫"
         return Decision(
             True,
             to=[message.no for message in earlier]
             + [held.message.no for held in theirs if held.called or held in extra],
             point=carry.decision.point if carry is not None else "",
-            reason="对方又补充了" if carry is not None else "有人在叫",
+            reason="对方又补充了" if carry is not None else reason,
             source="called" if called or carry is None else carry.decision.source,
+            optional=optional,
         )
 
     async def _work(self) -> None:

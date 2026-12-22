@@ -142,6 +142,50 @@ def test_names_and_facts_change_independently():
     assert member["names"] == ["青柠今天不修车", "青柠"]
 
 
+def test_a_name_copied_from_the_nickname_follows_it():
+    store = chat_with(message(WANG, "在", name="青柠"), message(LI, "在", name="星屿"))
+    store.update_member(CHAT, WANG, call="青柠")
+    store.update_member(CHAT, LI, call="小岛")
+    store.add(message(WANG, "换个名字", name="柚子"))
+    store.add(message(LI, "我也换", name="银河"))
+    wang, li = (store.members(CHAT, [uid])[0] for uid in (WANG, LI))
+    assert (wang["name"], wang["call"]) == ("柚子", "")
+    assert [alias["text"] for alias in wang["aliases"]] == ["青柠"]
+    assert (li["name"], li["call"], li["aliases"]) == ("银河", "小岛", [])
+
+
+def test_an_older_message_does_not_bring_back_a_former_name():
+    store = chat_with(message(WANG, "在", name="柚子", ts=NOON + 9000))
+    store.update_member(CHAT, WANG, call="柚子")
+    store.add(message(WANG, "很早以前说的", name="青柠", ts=NOON))
+    member = store.members(CHAT)[0]
+    assert (member["name"], member["call"]) == ("柚子", "柚子")
+    assert member["names"] == ["柚子", "青柠"] and member["last_ts"] == NOON + 9000
+
+
+def test_requests_are_kept_for_a_while_and_the_log_for_longer():
+    store = chat_with()
+    ids = [
+        store.add_decision(
+            CHAT,
+            source="gate",
+            reply=False,
+            state="quiet",
+            targets=[],
+            detail={"gate": {"log": str(number)}},
+        )
+        for number in range(4)
+    ]
+    for age, number in enumerate(reversed(ids)):
+        store.db.execute(
+            "UPDATE decisions SET ts=? WHERE id=?", (NOON - age * 100, number)
+        )
+    store.trim_decisions(NOON - 150, 3)
+    left = {number: store.decision(number) for number in ids}
+    assert left[ids[0]] is None and left[ids[1]]["detail"] == {}
+    assert left[ids[2]]["detail"] and left[ids[3]]["detail"]
+
+
 def test_an_old_file_is_opened_without_losing_anything(tmp_path):
     path = tmp_path / "chat.db"
     store = Store(path)

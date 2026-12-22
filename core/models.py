@@ -87,10 +87,43 @@ class Decision:
     # "called" when someone addressed the bot, "gate" when a model decided,
     # "skip" when the messages were too trivial to ask.
     source: str = "gate"
+    # They only used its name, so it may turn out that nobody asked the bot.
+    optional: bool = False
     error: str = ""
     # ID in the decision log, and what to show there.
     log: int = 0
     data: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class Seen:
+    """A picture the model really saw, not only its description."""
+
+    # The message it is in, and which of its pictures it is, from 1.
+    number: int
+    place: int
+    key: str
+
+
+@dataclass(slots=True)
+class Attached:
+    """A picture that goes along with a reply request."""
+
+    picture: Seen
+    # Nobody asked about it; it only was posted around the same time.
+    aside: bool = False
+    # The files the model gets, and how many pieces there are of a long picture.
+    files: list[str] = field(default_factory=list)
+    pieces: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class Fix:
+    """A better description for a picture; ``place`` is 0 when left out."""
+
+    number: int
+    place: int
+    text: str
 
 
 @dataclass(slots=True)
@@ -102,3 +135,4 @@ class Reply:
     # QQ numbers of the people to poke.
     pokes: list[str] = field(default_factory=list)
     silent: bool = False
+    fixes: list[Fix] = field(default_factory=list)

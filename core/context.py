@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 from . import prompts
 from .gate import gate_status, gate_system, gate_user
-from .models import Decision, Message
+from .models import Attached, Decision, Message, Seen
 from .people import (
     Member,
     clean_name,
@@ -30,7 +31,7 @@ TOPIC_MESSAGES = 5
 DIARY_DAYS = 3
 # Older entries are no longer "the last days", however quiet it was since.
 DIARY_SECONDS = 7 * 86400
-# How far back a question may refer to a photo without quoting it.
+# How far away a photo may be that is meant without quoting it.
 NEARBY_MESSAGES = 4
 NEARBY_SECONDS = 180
 
@@ -60,8 +61,6 @@ class ReplyPrompt:
     rules: str
     log: str
     now: str
-    # (message number, image key) of pictures sent along as pixels.
-    images: list[tuple[int, str]] = field(default_factory=list)
 
 
 def load_view(
@@ -98,11 +97,48 @@ def load_view(
         before_id=before_id,
         after_id=after_id,
     )
-    return make_view(store, chat, bot, messages)
+    return make_view(store, chat, bot, messages, known_people(store, chat))
 
 
-def make_view(store: Store, chat: str, bot: str, messages: list[Message]) -> View:
-    """Add quoted messages, names and image descriptions to some messages."""
+def known_people(store: Store, chat: str) -> list[Member]:
+    """Everybody in a chat with what is remembered about them.
+
+    To a private chat this adds what the groups remember about the very person
+    it is with, but nothing about anybody else there. The other way round
+    nothing is passed on: what is said in private stays there.
+    """
+    members = store.members(chat)
+    platform, _, uid = chat.partition(":FriendMessage:")
+    for member in members:
+        if member["uid"] != uid:
+            continue
+        for group in store.groups_of(uid):
+            if not group.startswith(f"{platform}:"):
+                continue
+            there = store.members(group, [uid])[0]
+            texts = {fact["text"] for fact in member["facts"]}
+            more = [fact for fact in there["facts"] if fact["text"] not in texts]
+            member["facts"] = [*member["facts"], *more]
+            member["call"] = member["call"] or there["call"]
+    return members
+
+
+def make_view(
+    store: Store,
+    chat: str,
+    bot: str,
+    messages: list[Message],
+    members: list[Member] | None = None,
+) -> View:
+    """Add quoted messages, names and image descriptions to some messages.
+
+    Args:
+        store: The database.
+        chat: Chat ID.
+        bot: The bot's name in the log.
+        messages: The messages, oldest first.
+        members: Everybody in the chat; those stored for it when left out.
+    """
     known = {message.mid: message for message in messages if message.mid}
     quoted: dict[str, Message] = {}
     for message in messages:
@@ -113,58 +149,77 @@ def make_view(store: Store, chat: str, bot: str, messages: list[Message]) -> Vie
         if found is not None and not found.hidden:
             quoted[mid] = found
     everything = sorted([*quoted.values(), *messages], key=lambda message: message.id)
-    members = store.members(chat)
+    members = store.members(chat) if members is None else members
     labels = label_members(everything, {member["uid"]: member for member in members})
     return View(messages, quoted, Log(bot, store.captions(everything), labels), members)
 
 
+def _pictures(message: Message, stickers: bool = False) -> list[Seen]:
+    """The photos of a message, and its stickers when asked for."""
+    return [
+        Seen(message.no, place, str(part["key"]))
+        for place, part in enumerate(message.images(), 1)
+        if part.get("key") and (stickers or not part.get("sticker"))
+    ]
+
+
 def target_images(
-    view: View, targets: list[Message], limit: int, *, nearby: bool
-) -> list[tuple[int, str]]:
+    view: View, targets: list[Message], limit: int, *, called: bool
+) -> list[Attached]:
     """Pictures worth sending as pixels: photos being answered or asked about.
 
     A sticker is only sent when somebody quotes it; otherwise its description
     says what it means, and seeing the picture only tempts the model to
     describe it.
 
+    Photos posted around the same time count too: people post a picture and
+    then ask "这是啥". When the bot joins in by itself, nobody asked about
+    them, so they are only there to keep it from getting them wrong.
+
     Args:
         view: The chat.
         targets: The messages being answered.
         limit: Most pictures to send.
-        nearby: Also look at photos posted shortly before the first target,
-            because people post a picture and then ask "这是啥". Not needed
-            when they quote what they mean.
+        called: Whether somebody asked the bot.
 
     Returns:
-        (message number, image key) pairs, oldest first.
+        The pictures, oldest first, still without files.
     """
-    sources: list[tuple[Message, bool]] = []
-    clear = any(target.images() or target.reply_to in view.quoted for target in targets)
-    if nearby and targets and not clear:
-        first = view.position(targets[0])
-        sources += [
-            (message, False)
-            for message in view.messages[max(0, first - NEARBY_MESSAGES) : first]
-            if targets[0].ts - message.ts < NEARBY_SECONDS and not message.is_self
-        ]
+    if limit <= 0 or not targets:
+        return []
+    asked: list[Seen] = []
     for target in targets:
-        sources.append((target, False))
-        if target.reply_to in view.quoted:
-            sources.append((view.quoted[target.reply_to], True))
-    found: list[tuple[int, str]] = []
-    for message, stickers in sources:
-        worth = [
-            str(part["key"])
-            for part in message.images()
-            if part.get("key") and (stickers or not part.get("sticker"))
+        quoted = view.quoted.get(target.reply_to)
+        for message, stickers in ((quoted, True), (target, False)):
+            if message is None or message.recalled:
+                continue
+            pictures = _pictures(message, stickers)
+            if message.has("forward") and len(pictures) > limit:
+                # A few out of many would not say which ones they are.
+                continue
+            asked += pictures
+    about = list(dict.fromkeys(asked))[-limit:]
+    # Whoever quotes something means that and nothing else.
+    quoting = any(target.reply_to in view.quoted for target in targets)
+    around: list[Seen] = []
+    if not (called and (about or quoting)):
+        first, last = view.position(targets[0]), view.position(targets[-1])
+        until = last + (0 if called else NEARBY_MESSAGES)
+        around = [
+            picture
+            for message in view.messages[max(0, first - NEARBY_MESSAGES) : until + 1]
+            if abs(targets[0].ts - message.ts) < NEARBY_SECONDS
+            and not (message.is_self or message.recalled or message.has("forward"))
+            for picture in _pictures(message)
+            if picture not in asked
         ]
-        if message.has("forward") and len(worth) > limit:
-            # A few out of many would not say which ones they are.
-            continue
-        for key in worth:
-            if (message.no, key) not in found:
-                found.append((message.no, key))
-    return found[-limit:] if limit > 0 else []
+    room = limit - len(about)
+    around = around[-room:] if room else []
+    attached = [
+        *(Attached(picture) for picture in about),
+        *(Attached(picture, aside=not called) for picture in around),
+    ]
+    return sorted(attached, key=lambda one: (one.picture.number, one.picture.place))
 
 
 def gate_prompt(
@@ -257,7 +312,7 @@ def reply_prompt(
     *,
     features: Features,
     now: float,
-    max_images: int,
+    attached: Sequence[Attached] = (),
     texts: prompts.Texts = prompts.BUILTIN,
     facts: bool = False,
     diary: str = "",
@@ -272,7 +327,7 @@ def reply_prompt(
         targets: The messages being answered.
         features: What the bot can do in replies.
         now: Current time.
-        max_images: Most pictures to send as pixels.
+        attached: The pictures that go along with the request.
         texts: The editable texts.
         facts: Whether to add what is remembered about people.
         diary: Text from ``diary_text``.
@@ -283,9 +338,6 @@ def reply_prompt(
         The pieces of the request.
     """
     newer = view.messages[view.position(targets[-1]) + 1 :] if targets else []
-    images = target_images(
-        view, targets, max_images, nearby=decision.source == "called"
-    )
     blocks = [f"{prompts.LOG_HEAD}\n{view.log.lines(view.messages, view.quoted)}"]
     if people := people_text(view, targets, facts=facts):
         blocks.append(f"{prompts.PEOPLE_HEAD}\n{people}")
@@ -301,10 +353,10 @@ def reply_prompt(
             view.quoted,
             now=now,
             newer=newer,
-            image_numbers=sorted({number for number, _ in images}),
+            attached=attached,
+            look=features.look,
             joining=prompts.own(texts, "joining", view.log.bot_name),
             hint=hint,
             added=added,
         ),
-        images=images,
     )

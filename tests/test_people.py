@@ -95,7 +95,6 @@ def test_somebody_who_is_only_talked_about_is_explained_too():
         view.messages,
         features=Features(),
         now=NOON,
-        max_images=0,
         facts=True,
     )
     assert "- 青柠（最近没说话）：周末去爬山" in built.log

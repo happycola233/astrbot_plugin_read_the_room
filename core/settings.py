@@ -85,6 +85,7 @@ class Settings:
     max_messages: int = 300
     max_hours: int = 24
     photos: int = 3
+    look: bool = True
     stickers: int = 35
     limit_faces: bool = True
     pokes: bool = True

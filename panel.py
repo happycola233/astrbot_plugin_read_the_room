@@ -34,6 +34,7 @@ from .core.render import HISTORY_CHARS, day_key, zone
 from .core.reply import writing_format
 from .core.settings import MAX_TEXT, SCHEMA, Settings, clean_config, clean_value
 from .core.statistics import SPANS, Statistics
+from .core.store import BY_USER
 from .core.vision import vision_prompt
 from .core.words import IDLE_SECONDS
 
@@ -963,6 +964,7 @@ class Panel:
                 "bytes": len(data),
                 "caption": row["caption"],
                 "sticker": bool(row["sticker"]),
+                "edited": row["edited"],
                 "error": row["error"],
             }
         )
@@ -983,7 +985,7 @@ class Panel:
             caption = str(payload.get("caption") or "").strip()[:400]
             if not caption:
                 return error_response("描述不能为空")
-            self.store.set_caption(key, caption, edited=True)
+            self.store.set_caption(key, caption, edited=BY_USER)
             self.store.set_sticker(key, bool(payload.get("sticker")))
         row = self.store.image(key)
         if row["error"]:
@@ -1115,9 +1117,11 @@ class Panel:
             whole,
             Decision(True, to=[last.no], source="called"),
             [last],
-            features=self.plugin.features(),
+            features=self.plugin.features(chat),
             now=time.time(),
-            max_images=settings.photos,
+            attached=await self.plugin.attach(
+                whole, [last], called=True, limit=settings.photos
+            ),
             texts=texts,
             facts=settings.memory,
             diary=diary_text(self.store, chat, time.time()) if settings.memory else "",

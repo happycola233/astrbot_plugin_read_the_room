@@ -16,6 +16,7 @@ from .core.segments import forward_items, parse_segments
 ORIGINAL = "_read_the_room_original"
 NAME_TIMEOUT = 5
 POKE_TIMEOUT = 10
+DIZZY_FACE = "34"
 SEND_ACTIONS = {
     "send_group_msg",
     "send_private_msg",
@@ -75,6 +76,29 @@ async def nickname(bot: Any, group_id: Any, uid: str) -> str:
         return ""
     info = info if isinstance(info, dict) else {}
     return str(info.get("card") or info.get("nickname") or "")
+
+
+async def sign(bot: Any, chat: str, mid: str) -> None:
+    """Put a dizzy face on a message; in private chats, send it.
+
+    Args:
+        bot: The QQ connection.
+        chat: The chat the message is in.
+        mid: The message.
+
+    Raises:
+        Exception: When QQ refuses or does not answer.
+    """
+    _, kind, target = chat.split(":", 2)
+    if kind == "GroupMessage":
+        call = bot.call_action(
+            "set_msg_emoji_like", message_id=int(mid), emoji_id=DIZZY_FACE
+        )
+    else:
+        # QQ has no reactions there.
+        face = {"type": "face", "data": {"id": DIZZY_FACE}}
+        call = bot.call_action("send_private_msg", user_id=int(target), message=[face])
+    await asyncio.wait_for(call, POKE_TIMEOUT)
 
 
 async def poke(bot: Any, chat: str, uid: str) -> None:

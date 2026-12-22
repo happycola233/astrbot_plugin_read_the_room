@@ -45,13 +45,14 @@ class Chat:
         answer = self.script([held.message.no for held in batch])
         return await answer if asyncio.iscoroutine(answer) else answer
 
-    def say(self, uid, text="", called=False):
+    def say(self, uid, text="", called=False, named=False):
         """Queue a message; its future tells whether it carries a reply."""
         self.number += 1
         item = message(
             uid, text or f"第 {self.number} 句", no=self.number, id=self.number
         )
-        held = Held(item, called, asyncio.get_running_loop().create_future())
+        future = asyncio.get_running_loop().create_future()
+        held = Held(item, called or named, future, named=named)
         held.future.add_done_callback(self._carried)
         self.loop.submit(held)
         return held
@@ -114,6 +115,73 @@ def test_call_during_the_judging_overrides_it():
         await chat.settled()
         # The overridden decision never shows up in the log.
         assert len(chat.decisions) == 1
+
+    asyncio.run(go())
+
+
+def test_whoever_was_just_answered_need_not_wait_for_a_lull(monkeypatch):
+    async def go():
+        for field, value in {"quiet_wait": 9, "rest": 9, "follow_wait": 0.02}.items():
+            monkeypatch.setattr(TIMING, field, value)
+        chat = Chat(lambda numbers: Decision(True, to=numbers[-1:]))
+        chat.say(WANG, called=True)
+        run = await chat.next_run()
+        for _ in range(2):
+            chat.loop.answered(run)
+            run.done.set()
+            await chat.settled()
+            # The second time right after it joined in by itself.
+            chat.say(HUA)
+            chat.say(WANG)
+            run = await chat.next_run()
+            assert not run.called and numbers(run) == [chat.number]
+        run.done.set()
+        await chat.settled()
+        # Others still wait until it is quiet, and so does somebody it left
+        # without an answer.
+        chat.loop.talking.clear()
+        chat.say(HUA)
+        chat.say(WANG)
+        await asyncio.sleep(0.1)
+        assert len(chat.judged) == 2 and not chat.runs
+        await chat.loop.close()
+
+    asyncio.run(go())
+
+
+def test_only_its_name_does_not_oblige_it_to_answer():
+    async def go():
+        chat = Chat()
+
+        async def answer(*said):
+            for uid, how in said:
+                chat.say(uid, **how)
+            run = await chat.next_run()
+            assert run.called
+            run.done.set()
+            await chat.settled()
+            return run.decision.optional
+
+        assert await answer((WANG, {"named": True}))
+        assert await answer((WANG, {"named": True}), (WANG, {}))
+        assert not await answer((WANG, {"called": True}))
+        # Somebody else is waiting for an answer.
+        assert not await answer((WANG, {"named": True}), (LI, {"called": True}))
+
+        # Added while the first answer was being written.
+        for first, second, optional in (
+            ("named", {}, True),
+            ("named", {"called": True}, False),
+            ("called", {"named": True}, False),
+        ):
+            chat.say(HUA, **{first: True})
+            await chat.next_run()
+            chat.say(HUA, "再说一句", **second)
+            chat.loop.run.done.set()
+            run = await chat.next_run()
+            assert run.redo == 1 and run.decision.optional is optional
+            run.done.set()
+            await chat.settled()
 
     asyncio.run(go())
 

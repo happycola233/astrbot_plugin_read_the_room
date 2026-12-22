@@ -73,6 +73,13 @@ def clip(text: str, limit: int) -> str:
     return f"{text[:limit].rstrip()}……（共 {len(text)} 字，后面省略）"
 
 
+def mentions(part: Part, message: Message) -> bool:
+    """Whether a part is an @ of whoever wrote a message."""
+    if part.get("t") != "at":
+        return False
+    return bool(part.get("self")) if message.is_self else part.get("uid") == message.uid
+
+
 class Log:
     """Renders messages of one chat.
 
@@ -193,11 +200,27 @@ class Log:
             return self.poke(part, by_bot)
         return str(part.get("text") or "")
 
-    def body(self, message: Message, *, limit: int = HISTORY_CHARS) -> str:
-        """Everything in a message as text, indented when it has many lines."""
+    def body(
+        self,
+        message: Message,
+        quoted: Message | None = None,
+        *,
+        limit: int = HISTORY_CHARS,
+    ) -> str:
+        """Everything in a message as text, indented when it has many lines.
+
+        Args:
+            message: The message.
+            quoted: The message it quotes, when the line already names it.
+            limit: Most characters of typed text to keep.
+        """
+        parts = message.parts
+        if quoted is not None and len(parts) > 1 and mentions(parts[0], quoted):
+            # QQ puts this in by itself. Left there, a line that calls the bot
+            # looks as if all of it was meant for whoever is quoted.
+            parts = parts[1:]
         text = "".join(
-            self.part(part, limit=limit, by_bot=message.is_self)
-            for part in message.parts
+            self.part(part, limit=limit, by_bot=message.is_self) for part in parts
         ).strip()
         return re.sub(r"\n+", "\n    ", text) or "（空消息）"
 
@@ -236,7 +259,7 @@ class Log:
                 head += f"「{text[: QUOTE_CHARS * 2]}」"
         elif message.reply_to:
             head += " 回复了一条更早的消息"
-        line = f"{head}：{self.body(message, limit=limit)}"
+        line = f"{head}：{self.body(message, quoted, limit=limit)}"
         if message.note:
             line += f"\n    （{message.note}）"
         return line

@@ -2,8 +2,12 @@
 
 import pytest
 from astrbot_plugin_read_the_room.core import prompts
-from astrbot_plugin_read_the_room.core.context import load_view, reply_prompt
-from astrbot_plugin_read_the_room.core.models import Decision
+from astrbot_plugin_read_the_room.core.context import (
+    load_view,
+    reply_prompt,
+    target_images,
+)
+from astrbot_plugin_read_the_room.core.models import Attached, Decision, Fix, Seen
 from astrbot_plugin_read_the_room.core.reply import (
     Features,
     drop_parts,
@@ -120,7 +124,7 @@ def test_parts_for_withdrawn_messages_are_dropped():
     assert drop_parts(text, set()) == text
 
 
-def request(store, *targets, source="called", point="", images=3):
+def request(store, *targets, source="called", point="", attached=()):
     view = load_view(store, CHAT, "云朵", limit=99)
     return reply_prompt(
         view,
@@ -128,7 +132,7 @@ def request(store, *targets, source="called", point="", images=3):
         list(targets),
         features=Features(),
         now=NOON + 999,
-        max_images=images,
+        attached=attached,
     )
 
 
@@ -141,16 +145,118 @@ def test_the_request_says_who_is_answered_even_when_others_kept_talking():
     assert built.log.count("这个怎么装") == 1
 
 
+def test_the_mention_qq_puts_into_quotes_is_left_out():
+    quoted = message(LI, "又欺负别人")
+    at = {"t": "at", "uid": LI, "name": "星屿"}
+    call = [at, {"t": "text", "text": " 云朵帮我欺负回去"}]
+    store = chat_with(
+        quoted,
+        message(WANG, parts=call, reply_to=quoted.mid),
+        message(WANG, parts=[at], reply_to=quoted.mid),
+        message(WANG, parts=call),
+    )
+    log = load_view(store, CHAT, "云朵", limit=9).log
+    lines = [
+        log.line(item, quoted if item.reply_to else None, shown={1})
+        for item in store.window(CHAT, limit=9)
+    ]
+    assert lines[1].endswith("回复星屿#1：云朵帮我欺负回去")
+    # With nothing else in it, or without a quote, it was meant.
+    assert lines[2].endswith("回复星屿#1：@星屿")
+    assert lines[3].endswith("青柠：@星屿 云朵帮我欺负回去")
+
+
+def test_only_mentioned_it_may_leave_the_talk_to_others():
+    asked = message(WANG, "云朵昨晚更新了")
+    store = chat_with(asked)
+    view = load_view(store, CHAT, "云朵", limit=9)
+
+    def now(optional):
+        decision = Decision(True, to=[1], source="called", optional=optional)
+        built = reply_prompt(view, decision, [asked], features=Features(), now=NOON)
+        return built.now
+
+    assert "青柠提到了你" in now(True) and "[不回]" in now(True)
+    assert "青柠在找你" in now(False) and "[不回]" not in now(False)
+
+
+def image(uid, *keys, sticker=False, **fields):
+    parts = [{"t": "image", "key": key, "sticker": sticker} for key in keys]
+    return message(uid, parts=parts, **fields)
+
+
+def attached(store, *targets, called=True, limit=3):
+    """Which pictures go along; those nobody asked about with a question mark."""
+    view = load_view(store, CHAT, "云朵", limit=99)
+    found = target_images(view, list(targets), limit, called=called)
+    return [one.picture.key + "?" * one.aside for one in found]
+
+
 def test_photos_are_sent_along_but_stickers_only_when_quoted():
-    photo = message(WANG, parts=[{"t": "image", "key": "p", "sticker": False}])
-    sticker = message(LI, parts=[{"t": "image", "key": "s", "sticker": True}])
+    photo, sticker = image(WANG, "p"), image(LI, "s", sticker=True)
     asked = message(WANG, "这是啥")
     quoting = message(HUA, "这个呢", reply_to=sticker.mid)
     store = chat_with(photo, sticker, asked, quoting)
-    assert request(store, asked).images == [(1, "p")]
-    assert request(store, quoting).images == [(2, "s")]
-    assert request(store, asked, source="gate", point="x").images == []
-    assert request(store, asked, images=0).images == []
+    assert attached(store, asked) == ["p"]
+    assert attached(store, quoting) == ["s"]
+    assert attached(store, asked, limit=0) == []
+
+
+def test_a_sticker_next_to_the_question_does_not_hide_the_photo():
+    photo, asked = image(WANG, "p"), image(WANG, "s", sticker=True)
+    store = chat_with(photo, asked)
+    assert attached(store, asked) == ["p"]
+
+
+def test_joining_in_it_sees_the_photos_around_but_they_are_no_question():
+    old = image(LI, "old", ts=NOON - 600)
+    before, target = image(LI, "a", "b"), message(WANG, "笑死")
+    after, mine = image(HUA, "c"), image("", "mine")
+    store = chat_with(old, before, target, after, mine)
+    assert attached(store, target, called=False) == ["a?", "b?", "c?"]
+    # What it is about comes first when there is no room for all.
+    quoting = message(HUA, "这个", reply_to=before.mid)
+    store.add(quoting)
+    assert attached(store, quoting, called=False, limit=2) == ["a", "b"]
+    assert attached(store, quoting, called=False) == ["a", "b", "c?"]
+    # Called, only what came before can be meant.
+    assert attached(store, target) == ["a", "b"]
+
+
+def test_a_withdrawn_photo_is_not_shown_any_more():
+    photo, asked = image(WANG, "p", mid="gone"), message(LI, "哈哈")
+    quoting = message(LI, "这个", reply_to="gone")
+    store = chat_with(photo, asked, quoting)
+    store.recall(CHAT, "gone")
+    assert attached(store, asked) == attached(store, quoting) == []
+    assert attached(store, asked, called=False) == []
+
+
+def test_the_request_says_what_the_pictures_are():
+    asked = message(WANG, "这是啥")
+    store = chat_with(asked)
+    assert "改说明" not in request(store, asked).now
+    one = Attached(Seen(4, 1, "k"), files=["1", "2", "3"], pieces=8)
+    now = request(store, asked, attached=[one]).now
+    assert "#4 里的图片原图" in now and "8 段" in now and "part 填 4" in now
+    assert "[改说明#编号" in now
+    one = Attached(Seen(4, 1, "k"), aside=True, files=["1"])
+    now = request(store, asked, source="gate", point="x", attached=[one]).now
+    assert "#4 是这会儿有人发的图" in now and "段" not in now.split("原图也附")[0]
+
+
+def test_corrected_descriptions_never_reach_the_chat():
+    reply = parse("是第二个路口啦\n[改说明#12：地图截图，写着「第二个路口左转」]")
+    assert reply.text == "是第二个路口啦"
+    assert reply.fixes == [Fix(12, 0, "地图截图，写着「第二个路口左转」")]
+    reply = parse("【改说明 #7-2: 两行\n字】[分段]好[表情包:得意]")
+    assert (reply.text, reply.sticker) == ("好", "得意")
+    assert reply.fixes == [Fix(7, 2, "两行\n字")]
+    # Joining in, it may only have looked.
+    reply = parse("[不回]\n[改说明#3：一只猫]")
+    assert reply.silent and reply.fixes == [Fix(3, 0, "一只猫")]
+    assert parse("好的\n[改说明#12：没写完").text == "好的"
+    assert not parse("好的\n[改说明#12：没写完").fixes
 
 
 def test_withdrawn_lines_are_marked_for_the_model():

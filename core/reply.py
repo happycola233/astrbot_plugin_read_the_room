@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Container
+from collections.abc import Callable, Container, Sequence
 from dataclasses import dataclass
 
 from . import prompts
 from .faces import FACE_NAMES
-from .models import Decision, Message, Reply
+from .models import Attached, Decision, Fix, Message, Reply
 from .render import Log, day_label, local_time
 
 SILENT_PATTERN = re.compile(r"[\[【]\s*不回\s*[\]】]")
+FIX_PATTERN = re.compile(
+    r"\s*[\[【]\s*改说明\s*#?\s*(\d+)(?:\s*-\s*(\d+))?\s*[:：]\s*(.{1,600}?)\s*[\]】]"
+    r"[ \t]*(?=\n|$|[\[【])",
+    re.S,
+)
+# The same marker without its end. Nobody in the chat should see it either.
+BROKEN_FIX_PATTERN = re.compile(r"\s*[\[【]\s*改说明[^\n]*")
 STICKER_PATTERN = re.compile(
     r"\s*[\[【]\s*表情包\s*[:：]\s*([^\[\]【】\n]{1,60})[\]】]\s*"
 )
@@ -70,6 +77,8 @@ class Features:
     at: bool = True
     sticker: bool = True
     poke: bool = True
+    # Looking at pictures from the log by itself.
+    look: bool = True
 
 
 def writing_format(features: Features) -> str:
@@ -97,6 +106,33 @@ def writing_rules(bot: str, features: Features, texts: prompts.Texts) -> str:
     )
 
 
+def image_notes(attached: Sequence[Attached], look: bool) -> list[str]:
+    """What the pictures are that go along with a request.
+
+    Args:
+        attached: The pictures.
+        look: Whether the model can look at more by itself.
+    """
+    notes = []
+    for template, aside in ((prompts.NOTE_IMAGES, False), (prompts.NOTE_ASIDE, True)):
+        numbers = {one.picture.number for one in attached if one.aside == aside}
+        if numbers:
+            shown = "、".join(f"#{number}" for number in sorted(numbers))
+            notes.append(template.format(numbers=shown))
+    for one in attached:
+        shown = len(one.files)
+        if one.pieces > shown:
+            note = prompts.NOTE_PIECES.format(
+                number=one.picture.number, pieces=one.pieces, shown=shown
+            )
+            if look:
+                note += prompts.NOTE_PIECES_LEFT.format(next=shown + 1)
+            notes.append(note)
+    if notes:
+        notes.append(prompts.NOTE_FIX)
+    return notes
+
+
 def now_text(
     log: Log,
     decision: Decision,
@@ -105,8 +141,9 @@ def now_text(
     *,
     now: float,
     newer: list[Message],
-    image_numbers: list[int],
     joining: str,
+    attached: Sequence[Attached] = (),
+    look: bool = False,
     hint: str = "",
     added: bool = False,
 ) -> str:
@@ -119,8 +156,9 @@ def now_text(
         quoted: Quoted messages by platform ID.
         now: Current time.
         newer: The messages after the last target.
-        image_numbers: Messages whose pictures are attached to the request.
         joining: What to mind when nobody asked the bot.
+        attached: The pictures that go along with the request.
+        look: Whether the model can look at more pictures by itself.
         hint: A last reminder about the answer, such as its length.
         added: Whether the person added something while a first answer was
             being written.
@@ -129,13 +167,7 @@ def now_text(
         The instruction.
     """
     speakers = list(dict.fromkeys(log.speaker(target) for target in targets))
-    notes = []
-    if image_numbers:
-        notes.append(
-            prompts.NOTE_IMAGES.format(
-                numbers="、".join(f"#{number}" for number in image_numbers)
-            )
-        )
+    notes = image_notes(attached, look)
     if len(speakers) > 1:
         notes.append(prompts.NOTE_SEVERAL)
     elif added:
@@ -143,7 +175,9 @@ def now_text(
     if newer:
         notes.append(prompts.NOTE_NEWER.format(count=len(newer), last=newer[-1].no))
     moment = local_time(now)
-    template = prompts.NOW_CALLED if decision.source == "called" else prompts.NOW_JOINED
+    template = prompts.NOW_JOINED
+    if decision.source == "called":
+        template = prompts.NOW_NAMED if decision.optional else prompts.NOW_CALLED
     text = template.format(
         time=f"{day_label(now)} {moment:%H:%M}",
         people="、".join(speakers),
@@ -184,11 +218,16 @@ def parse_reply(
     Returns:
         The cleaned reply.
     """
-    text = (text or "").strip()
+    text = text or ""
+    fixes = [
+        Fix(int(number), int(place or 0), words)
+        for number, place, words in FIX_PATTERN.findall(text)
+    ]
+    text = BROKEN_FIX_PATTERN.sub("", FIX_PATTERN.sub("", text)).strip()
     if SILENT_PATTERN.search(text):
         rest = SILENT_PATTERN.sub("", text)
         if len(re.sub(r"[\W_]+", "", rest)) < 4 or SILENT_PATTERN.match(text):
-            return Reply(silent=True)
+            return Reply(silent=True, fixes=fixes)
         text = rest
     text = LINE_BREAK_PATTERN.sub("", text)
     text = LOG_HEAD_PATTERN.sub("", text)
@@ -262,6 +301,7 @@ def parse_reply(
         text=SPLIT.join(pieces),
         sticker=stickers[0] if stickers and features.sticker else "",
         pokes=list(dict.fromkeys(pokes))[:MAX_POKES],
+        fixes=fixes,
     )
 
 

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import Message
+from .people import clean_name
 
 # Each entry upgrades the schema by one version. Never edit a released entry;
 # append a new one instead.
@@ -108,8 +109,15 @@ MIGRATIONS = (
     );
     CREATE INDEX dropped_time ON dropped(chat, ts);
     """,
+    """
+    ALTER TABLE images ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;
+    """,
 )
 MAX_NAMES = 5
+# Who last wrote the description of a picture, if not the vision model.
+BY_USER, BY_BOT = 1, 2
+# A picture that could not be described so often is left alone.
+MAX_TRIES = 3
 # Why a fact is gone: somebody asked for it in the chat or removed it on the
 # page, a round of remembering or the daily clean-up let go of it, its last day
 # is over, or there was no more room.
@@ -265,13 +273,13 @@ class Store:
 
     def _touch_member(self, message: Message) -> None:
         row = self.db.execute(
-            "SELECT names, last_ts FROM members WHERE chat=? AND uid=?",
-            (message.chat, message.uid),
+            "SELECT * FROM members WHERE chat=? AND uid=?", (message.chat, message.uid)
         ).fetchone()
-        names = json.loads(row["names"]) if row else []
-        if message.name in names:
-            names.remove(message.name)
-        names = [message.name, *names][:MAX_NAMES]
+        name = message.name
+        names = [name, *json.loads(row["names"])] if row else [name]
+        if row and message.ts < row["last_ts"]:
+            # An older message that was fetched later only tells a former name.
+            name, names = row["name"], [*names[1:], name]
         self.db.execute(
             "INSERT INTO members(chat, uid, name, names, messages, last_ts)"
             " VALUES(?,?,?,?,1,?) ON CONFLICT(chat, uid) DO UPDATE SET"
@@ -280,10 +288,29 @@ class Store:
             (
                 message.chat,
                 message.uid,
-                message.name,
-                json.dumps(names, ensure_ascii=False),
+                name,
+                json.dumps(list(dict.fromkeys(names))[:MAX_NAMES], ensure_ascii=False),
                 message.ts,
             ),
+        )
+        if row and row["call"] and row["call"] == clean_name(row["name"]):
+            self._follow_rename(row, name)
+
+    def _follow_rename(self, row: sqlite3.Row, name: str) -> None:
+        """Give up a name that was only copied from the nickname before.
+
+        What people really call somebody stays when their nickname changes. A
+        copy of the old nickname would keep the new one from showing up.
+        """
+        old = row["call"]
+        if old == clean_name(name):
+            return
+        aliases = json.loads(row["aliases"])
+        if all(alias["text"] != old for alias in aliases):
+            aliases.append({"text": old})
+        self.db.execute(
+            "UPDATE members SET call='', aliases=? WHERE chat=? AND uid=?",
+            (json.dumps(aliases, ensure_ascii=False), row["chat"], row["uid"]),
         )
 
     def save_parts(self, message: Message) -> None:
@@ -619,16 +646,25 @@ class Store:
     # ---- images ----
 
     def see_image(
-        self, key: str, *, sticker: bool, path: str, ts: float
+        self, key: str, *, sticker: bool, path: str, ts: float, look: bool = True
     ) -> sqlite3.Row:
-        """Register an image and return its row."""
+        """Register an image and return its row.
+
+        Args:
+            key: The image's key.
+            sticker: Whether it was sent as a sticker.
+            path: The shrunk version.
+            ts: When it was sent.
+            look: Whether it is going to be described; otherwise it is only kept.
+        """
         with self.lock, self.db:
             self.db.execute(
-                "INSERT INTO images(key, sticker, path, first_ts, last_ts)"
-                " VALUES(?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET seen=seen+1,"
+                "INSERT INTO images(key, sticker, path, status, first_ts, last_ts)"
+                " VALUES(?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET seen=seen+1,"
                 " last_ts=MAX(last_ts, excluded.last_ts),"
-                " path=CASE WHEN excluded.path<>'' THEN excluded.path ELSE path END",
-                (key, int(sticker), path, ts, ts),
+                " path=CASE WHEN excluded.path<>'' THEN excluded.path ELSE path END,"
+                " status=CASE WHEN status='kept' THEN excluded.status ELSE status END",
+                (key, int(sticker), path, "pending" if look else "kept", ts, ts),
             )
             return self.db.execute(
                 "SELECT * FROM images WHERE key=?", (key,)
@@ -639,15 +675,40 @@ class Store:
         rows = self._rows("SELECT * FROM images WHERE key=?", (key,))
         return rows[0] if rows else None
 
-    def set_caption(
-        self, key: str, caption: str, *, error: str = "", edited: bool = False
-    ) -> None:
-        """Store the description of an image, or why there is none."""
+    def set_caption(self, key: str, caption: str, *, edited: int = 0) -> None:
+        """Store the description of an image.
+
+        Args:
+            key: The image's key.
+            caption: The description.
+            edited: ``BY_USER`` or ``BY_BOT`` when it is not the vision model's.
+        """
         self._write(
-            "UPDATE images SET caption=?, status=?, error=?, edited=MAX(edited, ?)"
+            "UPDATE images SET caption=?, edited=?, status='done', error='', tries=0"
             " WHERE key=?",
-            (caption, "failed" if error else "done", error, int(edited), key),
+            (caption, edited, key),
         )
+
+    def caption_failed(self, key: str, error: str) -> None:
+        """Note why an image could not be described; an earlier text stays."""
+        self._write(
+            "UPDATE images SET status=CASE caption WHEN '' THEN 'failed' ELSE status END,"
+            " error=?, tries=tries+1 WHERE key=?",
+            (error, key),
+        )
+
+    def undescribed(self) -> list[str]:
+        """Keys of the pictures that still lack a description, the newest first.
+
+        Some failed, others were cut off by a restart. Those nobody wanted to
+        have described are left out.
+        """
+        rows = self._rows(
+            "SELECT key FROM images WHERE caption='' AND status<>'kept' AND tries<?"
+            " ORDER BY last_ts DESC",
+            (MAX_TRIES,),
+        )
+        return [row["key"] for row in rows]
 
     def set_sticker(self, key: str, sticker: bool) -> None:
         """Say whether a picture is used as a sticker."""
@@ -839,13 +900,17 @@ class Store:
                 links[number] = row["id"]
         return links
 
-    def trim_decisions(self, keep_details: int, keep_rows: int) -> None:
-        """Drop old request texts first, then old log rows."""
+    def trim_decisions(self, before: float, keep_rows: int) -> None:
+        """Drop old request texts first, then old log rows.
+
+        Args:
+            before: Requests older than this timestamp lose their texts.
+            keep_rows: So many rows are kept.
+        """
         with self.lock, self.db:
             self.db.execute(
-                "UPDATE decisions SET detail='{}' WHERE detail<>'{}' AND id NOT IN"
-                " (SELECT id FROM decisions WHERE detail<>'{}' ORDER BY id DESC LIMIT ?)",
-                (keep_details,),
+                "UPDATE decisions SET detail='{}' WHERE ts<? AND detail<>'{}'",
+                (before,),
             )
             self.db.execute(
                 "DELETE FROM decisions WHERE id NOT IN"

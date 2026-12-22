@@ -45,13 +45,20 @@ const LOOP_STATES = {
   replying: "正在写回复",
 };
 const TOOLS = {
-  read_web_page: "在读网页",
-  look_at_web_page: "在看网页的样子",
-  search_chat: "在翻聊天记录",
-  remember: "在记事情",
-  qq_react: "在贴表情",
-  qq_poke: "在戳人",
-  recall_message: "在撤回消息",
+  read_web_page: "读网页",
+  look_at_web_page: "看网页的样子",
+  search_chat: "翻聊天记录",
+  look_at_picture: "看图",
+  remember: "记事情",
+  forget: "忘掉事情",
+  qq_avatar: "看头像",
+  qq_react: "贴表情",
+  qq_poke: "戳人",
+  qq_recall: "撤回消息",
+  recall_message: "撤回消息",
+  future_task: "定时任务",
+  send_message_to_user: "发消息",
+  steal_meme: "偷表情包",
 };
 // What became of a decision: text and tone.
 const OUTCOMES = {
@@ -67,6 +74,9 @@ const OUTCOMES = {
   timeout: ["太久没写完，没发", "bad"],
   stopped: ["被 /stop 叫停了", "calm"],
 };
+// A message that only mentions the bot may be left to the others.
+const outcomeOf = ({ state, source }) =>
+  state === "silent" && source === "called" ? ["看完觉得不用接", "calm"] : OUTCOMES[state];
 const KINDS = [
   ["", "全部"],
   ["joined", "自己插话"],
@@ -396,7 +406,7 @@ function renderDoing() {
     : now.sending
       ? "在发"
       : now.tool
-        ? TOOLS[now.tool] || `在用 ${now.tool}`
+        ? `在${TOOLS[now.tool] || `用 ${now.tool}`}`
         : now.redo
           ? "对方又补充了，在重写"
           : "在写";
@@ -630,14 +640,14 @@ function decisionRow(item) {
         .map((message) => `<p><b>${esc(message.name)}</b>${messageHtml(message.text)}</p>`)
         .join("")
     : `<p class="faint">原消息已经不在记录里了</p>`;
-  const [outcome, tone] = OUTCOMES[item.state] || ["", "calm"];
+  const [outcome, tone] = outcomeOf(item) || ["", "calm"];
   const source = item.source === "called" ? "被叫到" : "自己插话";
   let said;
   if (item.state === "sent") {
     said = `<div class="bubble">${messageHtml(item.output)}</div>
       <span class="why">${source}${item.source === "called" ? "" : `：${esc(item.reason)}`}</span>`;
   } else {
-    const reason = item.reason && item.reason !== "有人在叫" ? `：${esc(item.reason)}` : "";
+    const reason = item.reason && item.source !== "called" ? `：${esc(item.reason)}` : "";
     said = `<span class="outcome ${tone}">${tone === "bad" ? icon("alert") : ""}${outcome}${reason}</span>`;
   }
   const wait = item.stats.wait ? `<span class="wait" title="从看到消息到发出">${Math.round(item.stats.wait)} 秒</span>` : "";
@@ -700,14 +710,33 @@ const fold = (title, text, open = false) =>
         <div class="code"><button class="btn small icon subtle" type="button" data-do="copy" title="复制" aria-label="复制">${icon("copy")}</button><pre>${esc(text)}</pre></div></details>`
     : "";
 
+// What a tool was asked for, in a few words.
+const ARGUMENTS = {
+  number: (value) => `#${value}`,
+  which: (value) => `第 ${value} 张`,
+  part: (value) => `第 ${value} 部分`,
+};
+const askedFor = (args) =>
+  Object.entries(args || {})
+    .filter(([, value]) => value && String(value))
+    .map(([key, value]) => ARGUMENTS[key]?.(value) ?? (typeof value === "string" ? value : JSON.stringify(value)))
+    .join("，");
+
+const callHtml = ({ name, args, seconds: took, result }) => {
+  const known = took !== undefined;
+  const text = `它填的：${JSON.stringify(args || {}, null, 1).replace(/\n\s*/g, " ")}\n\n${known ? `工具回的：\n${result || "（什么都没有）"}` : "这次没有跑完。"}`;
+  return `<details class="fold call"><summary>${icon("right")}<span>${esc(TOOLS[name] || name)}</span><span class="asked">${esc(askedFor(args))}</span><small>${known ? seconds(took) : "没跑完"}</small></summary>
+    <div class="code"><button class="btn small icon subtle" type="button" data-do="copy" title="复制" aria-label="复制">${icon("copy")}</button><pre>${esc(text)}</pre></div></details>`;
+};
+
 const stepHtml = (name, title, meta, body, tone = "") =>
   `<li class="${tone}"><span class="step-icon">${icon(name)}</span><div><h3>${title}${meta ? `<small>${meta}</small>` : ""}</h3>${body}</div></li>`;
 
 function renderDrawer(detail) {
-  const { gate, reply, raw, thinking, error, lookups } = detail.detail;
+  const { gate, reply, raw, thinking, error, lookups, calls, fixed } = detail.detail;
   const stats = detail.stats;
   const called = detail.source === "called";
-  $("drawer-title").textContent = called ? "有人叫它" : detail.state === "skip" ? "没去问模型" : detail.reply ? "自己插话" : "没开口";
+  $("drawer-title").textContent = called ? (stats.named ? "有人提到它" : "有人叫它") : detail.state === "skip" ? "没去问模型" : detail.reply ? "自己插话" : "没开口";
   $("drawer-sub").textContent = `${dayName(detail.ts)} ${clock(detail.ts)}`;
   const steps = [];
   const seen = detail.messages.map((message) => `<p>${messagesLink(`#${message.no}`, message.no, 0, "no")}<b>${esc(message.name)}</b>${messageHtml(message.text)}</p>`);
@@ -720,7 +749,7 @@ function renderDrawer(detail) {
     ),
   );
   const verdict = called
-    ? `<p>${esc(detail.reason)}，一定会回，不用判断。</p>`
+    ? `<p>${esc(detail.reason)}，${stats.named ? "没有 @ 它，接不接由它看完聊天自己定。" : "一定会回，不用判断。"}</p>`
     : `<p>${detail.reply ? "开口" : "不开口"}：${esc(detail.reason || "没写理由")}</p>${detail.point ? `<p>想说的大意：${esc(detail.point)}</p>` : ""}`;
   steps.push(
     stepHtml(
@@ -741,25 +770,31 @@ function renderDrawer(detail) {
     const tools = reply?.tools?.length ? `<p class="faint">能用的工具：${reply.tools.map(esc).join("、")}</p>` : "";
     const redo = stats.redo ? "<p>写到一半对方又补充了，所以重写了一次。</p>" : "";
     steps.push(stepHtml("edit", "写回复", tokensText(stats, "reply"), redo + requests.join("") + tools + fold("它当时的思考", thinking) + fold("模型原话", raw)));
+    if (calls?.length) {
+      steps.push(stepHtml("zap", "用了工具", `${calls.length} 次`, calls.map(callHtml).join("")));
+    }
     if (lookups?.length) {
       steps.push(stepHtml("search", "查了什么", "", `<ul>${lookups.map((text) => `<li>${esc(text)}</li>`).join("")}</ul>`));
     }
-    const [outcome, tone] = OUTCOMES[detail.state] || ["发出去了", "good"];
+    const link = (no) => messagesLink(`#${no}`, no, 0, "link");
+    const [outcome, tone] = outcomeOf(detail) || ["发出去了", "good"];
     const cut = stats.cut ? "<p>说到一半对方撤回了，后面的没再发。</p>" : "";
     const result = detail.output ? `<div class="bubble">${messageHtml(detail.output)}</div>${cut}` : "";
+    const better = fixed?.length ? `<p>看过原图，顺手把 ${[...new Set(fixed)].map(link).join("、")} 的图片说明改对了。</p>` : "";
+    const signed = stats.signed ? `<p>${detail.chat.includes(":GroupMessage:") ? `在 ${link(stats.signed)} 上贴了个「晕」` : "发了个「晕」"}，让对方知道它看到了，只是没回成。</p>` : "";
     steps.push(
       stepHtml(
         tone === "bad" ? "alert" : tone === "good" ? "check" : "x",
         outcome,
         stats.wait ? `从看到消息算起 ${seconds(stats.wait)}` : "",
-        result + (error ? `<p class="error">${esc(error)}</p>` : ""),
+        result + better + (error ? `<p class="error">${esc(error)}</p>` : "") + signed,
         tone,
       ),
     );
   }
   const trimmed = !gate && !reply && detail.state !== "skip" && !(called && detail.state === "writing");
   $("drawer-body").innerHTML = `<ol class="steps">${steps.join("")}</ol>
-    ${trimmed ? `<p class="fine">完整的请求只留最近 200 次，这一次的已经清理了。</p>` : ""}`;
+    ${trimmed ? `<p class="fine">完整的请求只留 14 天，这一次的已经清理了。</p>` : ""}`;
   $("drawer-body").scrollTop = 0;
   const index = state.decisions.findIndex((row) => row.id === detail.id);
   for (const button of document.querySelectorAll("#drawer [data-do=step]")) {
@@ -1240,14 +1275,16 @@ async function moreImages(way, current) {
   renderImages();
 }
 
+const IMAGE_STATES = { failed: "没看成", kept: "没让它看" };
+
 function renderImages() {
   const { items, total } = state.images;
   const cards = items
     .map(
       (item) => `<button type="button" class="picture" data-do="picture" data-key="${esc(item.key)}">
         <span class="frame" ${preview(item.key)}>${previewImage(item.key)}</span>
-        <span class="caption ${item.caption ? "" : "faint"}">${item.caption ? highlight(item.caption, state.imageQuery) : item.status === "failed" ? "没看成" : "正在看…"}</span>
-        <span class="fine">${item.sticker ? "表情包" : "图片"}，出现 ${item.seen} 次${item.edited ? "，手动改过" : ""}</span>
+        <span class="caption ${item.caption ? "" : "faint"}">${item.caption ? highlight(item.caption, state.imageQuery) : IMAGE_STATES[item.status] || "正在看…"}</span>
+        <span class="fine">${item.sticker ? "表情包" : "图片"}，出现 ${item.seen} 次${["", "，手动改过", "，它自己改过"][item.edited] || ""}</span>
       </button>`,
     )
     .join("");
@@ -1263,7 +1300,7 @@ function renderImages() {
         state.imageKind,
       )}
       ${searchBox("image-search", state.imageQuery, "搜说明")}
-      <span class="fine">每张图只看一次，存成一句话，以后都用这句。</span>
+      <span class="fine">每张图先看一次，存成一句话。聊到细节时，它会再去翻原图。</span>
     </div>
     ${cards ? `<div class="gallery">${cards}</div>` : `<section class="card">${empty("没有图片", state.imageQuery || state.imageKind ? "换个条件看看。" : "群里发过的图会出现在这里。")}</section>`}
     ${items.length < total ? edge("older") : ""}`;
@@ -1288,7 +1325,7 @@ async function openPicture(key, onClose = null) {
         ${row.picture ? `<p class="fine">${pictureFacts(row)}</p>` : ""}
       </div>
       <div>
-        <label class="field"><span>说明</span><textarea id="picture-caption" rows="6" maxlength="400">${esc(row.caption)}</textarea></label>
+        <label class="field"><span>说明</span><textarea id="picture-caption" rows="6" maxlength="400">${esc(row.caption)}</textarea>${row.edited === 2 ? "<small>它看过原图后自己改的。</small>" : ""}</label>
         <div class="field"><span>算哪种</span>${segmented(
           "picture-kind",
           [
@@ -1296,7 +1333,7 @@ async function openPicture(key, onClose = null) {
             ["photo", "图片"],
           ],
           row.sticker ? "sticker" : "photo",
-        )}<small>表情包当一句话看，不描述画面；图片会在有人问时连图一起给它看。</small></div>
+        )}<small>表情包当一句话看，不描述画面；图片会在聊到时连图一起给它看。</small></div>
         ${row.error ? `<p class="error">上次没看成：${esc(row.error)}</p>` : ""}
       </div></div>`,
     foot: `<button class="btn left" type="button" data-do="look-again" data-key="${esc(key)}" ${row.picture ? "" : "disabled"}>${icon("eye")}<span>重新看一遍</span></button>

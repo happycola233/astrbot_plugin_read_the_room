@@ -15,6 +15,7 @@ to AstrBot's hooks.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import random
 import re
@@ -35,6 +36,7 @@ from astrbot.core.star.filter.command import CommandFilter
 from astrbot.core.star.filter.command_group import CommandGroupFilter
 from astrbot.core.utils.io import download_image_by_url
 from astrbot.core.utils.plugin_scope import current_plugin_id
+from mcp.types import CallToolResult, ImageContent, TextContent
 
 from . import qq
 from .core import forget, memory, prompts
@@ -46,14 +48,17 @@ from .core.context import (
     load_view,
     make_view,
     reply_prompt,
+    target_images,
 )
 from .core.faces import FACE_NAMES
 from .core.gate import is_trivial, just_spoke, parse_gate
+from .core.looking import Answer, find_face, look_at
 from .core.lookup import look_up
 from .core.loop import ChatLoop, Held, Run, Timing
-from .core.models import Decision, Message
+from .core.models import Attached, Decision, Fix, Message
 from .core.models import Reply as ParsedReply
 from .core.people import clean_name, identify, name_index
+from .core.pictures import look_closely
 from .core.records import lookups, note_text, tool_lookups
 from .core.render import day_key, span_label, use_zone
 from .core.reply import (
@@ -71,8 +76,8 @@ from .core.segments import (
     voice_transcript,
 )
 from .core.settings import Settings
-from .core.store import Store
-from .core.vision import Captioner, vision_prompt
+from .core.store import BY_BOT, BY_USER, Store
+from .core.vision import Captioner, clean_caption, vision_prompt
 from .panel import Panel
 
 PLUGIN_NAME = "astrbot_plugin_read_the_room"
@@ -80,6 +85,7 @@ MESSAGE_KEY = "read_the_room_message"
 SEEN_KEY = "read_the_room_seen"
 NOTE_KEY = "read_the_room_note"
 RUN_KEY = "read_the_room_run"
+LOOKS_KEY = "read_the_room_looks"
 CURRENT_RUN: ContextVar[Run | None] = ContextVar("read_the_room_run", default=None)
 
 # Messages shown to the model that decides whether to speak.
@@ -92,7 +98,9 @@ IMAGE_WAIT = 8
 # The same when a merged forward full of pictures is being answered.
 FORWARD_WAIT = 25
 # Most pictures of one message that are described; more are only kept.
-MAX_LOOKS = 20
+MAX_DESCRIBED = 20
+# So often the model may look at a picture itself for one reply.
+MAX_LOOKS = 4
 # Forwards inside forwards are opened this deep.
 FORWARD_DEPTH = 3
 # After a start, forwards of the last days that could not be opened are retried.
@@ -106,8 +114,11 @@ DOWNLOAD_TIMEOUT = 20
 # The reply quotes its target once this many messages came in between.
 QUOTE_AFTER = 3
 HISTORY_COUNT = 100
-KEEP_DETAILS = 200
+KEEP_DETAILS_SECONDS = 14 * 86400
 KEEP_DECISIONS = 5000
+# As much of a tool's arguments and answer is kept for the page.
+MAX_ARGUMENT = 500
+MAX_RESULT = 6000
 MAX_IMAGE_BYTES = 500 * 1024 * 1024
 MEMORY_OVERLAP = 20
 LEARN_RETRY_SECONDS = 600
@@ -136,6 +147,10 @@ PERSONA_ERROR_EXTRA = "persona_custom_error_message"
 RESET_EXTRA = "_clean_group_context_session"
 STICKER_TOOLS = ("search_meme", "send_meme")
 POKE_TOOLS = ("qq_poke",)
+# Ours knows people by the names in the log, and shows the picture itself.
+AVATAR_TOOLS = ("qq_avatar",)
+LOOK_TOOL = "look_at_picture"
+AVATAR_URL = "https://q1.qlogo.cn/g?b=qq&nk={uid}&s=640"
 # AstrBot's own ways to answer in groups: a bare "@bot", and joining in by chance.
 BUILTIN_STAR = "builtin_stars.astrbot.main"
 BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
@@ -145,7 +160,7 @@ BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
     PLUGIN_NAME,
     "happycola233",
     "让机器人像群友一样聊天：看懂上下文和图片，自己判断什么时候开口，记得自己说过什么",
-    "1.5.0",
+    "1.6.0",
 )
 class ReadTheRoom(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -377,7 +392,7 @@ class ReadTheRoom(Star):
         message: Message | None = event.get_extra(MESSAGE_KEY)
         if message is None or event.get_result():
             return
-        called = self.is_called(message)
+        called, named = self.call_of(message)
         if event._has_send_oper and not called:
             # Another plugin already reacted, for example to a link.
             return
@@ -391,6 +406,7 @@ class ReadTheRoom(Star):
             called=called,
             future=asyncio.get_running_loop().create_future(),
             payload=event,
+            named=named,
             rank=int(event.is_admin()),
         )
         self.loop_of(message.chat).submit(held)
@@ -456,25 +472,30 @@ class ReadTheRoom(Star):
             return not settings.groups or target in settings.groups
         return settings.private and target not in settings.ignore
 
-    def is_called(self, message: Message) -> bool:
-        """Whether a message addresses the bot, so it must be answered."""
+    def call_of(self, message: Message) -> tuple[bool, bool]:
+        """Whether a message addresses the bot, and whether only by its name.
+
+        A mention, a quote and everything in private must be answered. A name
+        may just be somebody talking about the bot.
+        """
         if message.has("poke"):
             # That may also be answered with a poke, or not at all.
-            return False
+            return False, False
         if ":FriendMessage:" in message.chat:
-            return True
+            return True, False
         if any(part.get("self") for part in message.parts):
-            return True
+            return True, False
         if message.reply_to:
             quoted = self.store.by_mid(message.chat, message.reply_to)
             if quoted is not None and quoted.is_self:
-                return True
+                return True, False
         said = message.text() + "".join(
             str(part.get("text") or "")
             for part in message.parts
             if part["t"] == "voice"
         )
-        return any(name in said for name in self.settings_of(message.chat).names)
+        named = any(name in said for name in self.settings_of(message.chat).names)
+        return named, named
 
     def _name_chat(self, chat: str, name: str, event: AstrMessageEvent) -> None:
         name = name or (event.get_sender_name() if event.is_private_chat() else "")
@@ -724,7 +745,7 @@ class ReadTheRoom(Star):
 
         await asyncio.gather(
             *(
-                keep(part, not message.hidden and index < MAX_LOOKS)
+                keep(part, not message.hidden and index < MAX_DESCRIBED)
                 for index, part in enumerate(message.images())
             )
         )
@@ -801,12 +822,15 @@ class ReadTheRoom(Star):
         keys = [
             part["key"]
             for message in fresh
-            for part in message.images()[:MAX_LOOKS]
+            for part in message.images()[:MAX_DESCRIBED]
             if part.get("key")
         ]
         await self.captioner.wait(keys, max(0.1, deadline - time.monotonic()))
 
     async def _describe(self, key: str, path: Path, sticker: bool) -> str:
+        files, pieces = await asyncio.to_thread(
+            self.captioner.files.for_models, key, path
+        )
         text, _, _ = await self._ask(
             "vision",
             self.settings.vision_model,
@@ -816,11 +840,20 @@ class ReadTheRoom(Star):
                 path.stem.endswith("-a"),
                 self.settings.bot,
                 self.settings.texts,
+                shown=len(files),
+                pieces=pieces,
             ),
-            images=[str(path)],
+            images=[str(file) for file in files],
             timeout=VISION_TIMEOUT,
         )
         return text
+
+    async def attach(
+        self, view: View, targets: list[Message], *, called: bool, limit: int
+    ) -> list[Attached]:
+        """The pictures that go along with a reply, with their files."""
+        wanted = target_images(view, targets, limit, called=called)
+        return await asyncio.to_thread(self.captioner.attach, wanted)
 
     # ---- small model calls ----
 
@@ -924,6 +957,7 @@ class ReadTheRoom(Star):
         return Timing(
             called_wait=settings.called_wait,
             called_max=settings.called_wait * 3 + 1,
+            follow_wait=settings.called_wait + 1,
             quiet_wait=settings.quiet_wait,
             quiet_max=settings.quiet_wait * 4,
             max_redo=int(settings.redo),
@@ -984,6 +1018,8 @@ class ReadTheRoom(Star):
             for key, value in decision.data.pop("stats", {}).items()
         }
         stats["seen"] = [held.message.no for held in batch]
+        if decision.optional:
+            stats["named"] = True
         if decision.reply:
             state = "writing"
         elif decision.poke:
@@ -1008,11 +1044,19 @@ class ReadTheRoom(Star):
             detail={"gate": decision.data} if decision.data else {},
         )
         if decision.log % 50 == 0:
-            self.store.trim_decisions(KEEP_DETAILS, KEEP_DECISIONS)
+            self.store.trim_decisions(
+                time.time() - KEEP_DETAILS_SECONDS, KEEP_DECISIONS
+            )
 
     # ---- replying ----
 
-    def features(self) -> Features:
+    def _can_see(self, chat: str) -> bool:
+        """Whether the model that replies in a chat takes pictures."""
+        provider = self.context.get_using_provider(chat or None)
+        senses = provider.provider_config.get("modalities") if provider else None
+        return not senses or "image" in senses
+
+    def features(self, chat: str = "") -> Features:
         """What can be used in replies right now."""
         helper = self._star("astrbot_plugin_qq_message_plus")
         return Features(
@@ -1021,6 +1065,7 @@ class ReadTheRoom(Star):
             sticker=self.settings.stickers > 0
             and self._star("astrbot_plugin_stealer") is not None,
             poke=self.settings.pokes,
+            look=self.settings.look and self._can_see(chat),
         )
 
     async def _poke(self, chat: str, bot: Any, uid: str) -> bool:
@@ -1062,11 +1107,11 @@ class ReadTheRoom(Star):
         except Exception as error:
             logger.error(f"Could not build the request: {error}", exc_info=True)
             if run is not None:
-                run.data["error"] = f"拼请求时出错：{error}"
+                run.data.update(state="error", error=f"拼请求时出错：{error}")
                 event.stop_event()
 
     async def _fill(self, run: Run, req: ProviderRequest) -> None:
-        settings, features = self.settings, self.features()
+        settings, features = self.settings, self.features(run.chat)
         ids = {target.no for target in run.targets}
         quoted = [
             found
@@ -1093,13 +1138,19 @@ class ReadTheRoom(Star):
             if offered and random.random() * 100 < settings.stickers
             else ""
         )
+        attached = await self.attach(
+            view,
+            targets,
+            called=run.called,
+            limit=settings.photos if self._can_see(run.chat) else 0,
+        )
         built = reply_prompt(
             view,
             run.decision,
             targets,
             features=features,
             now=time.time(),
-            max_images=settings.photos,
+            attached=attached,
             texts=settings.texts,
             facts=settings.memory,
             diary=diary_text(self.store, run.chat, time.time())
@@ -1109,16 +1160,12 @@ class ReadTheRoom(Star):
             added=run.redo > 0,
         )
         run.data["view"] = view
+        run.data["seen"] = [one.picture for one in attached]
         run.data["written_at"] = time.time()
         req.system_prompt = f"{req.system_prompt or ''}\n\n{built.rules}".strip()
         req.contexts = self._contexts(req, built.log)
         req.prompt = built.now
-        req.image_urls = [
-            row["path"]
-            for _, key in built.images
-            if (row := self.store.image(key)) is not None
-            and Path(row["path"]).is_file()
-        ]
+        req.image_urls = [path for one in attached for path in one.files]
         req.audio_urls = []
         self._drop_redundant(req)
         # Stickers and pokes are written into the reply instead, which needs no
@@ -1126,6 +1173,7 @@ class ReadTheRoom(Star):
         spare = [
             *(STICKER_TOOLS if features.sticker else ()),
             *(POKE_TOOLS if features.poke else ()),
+            *(AVATAR_TOOLS if features.look else (LOOK_TOOL,)),
             # Ours knows messages by number, the other needs them quoted.
             "qq_recall" if settings.recall else "recall_message",
         ]
@@ -1137,14 +1185,13 @@ class ReadTheRoom(Star):
         chat = event.unified_msg_origin
         if not self.store.window(chat, limit=1) or not self.in_scope(chat):
             return
-        settings = self.settings
+        settings, features = self.settings, self.features(chat)
         built = reply_prompt(
             self._view(chat),
             Decision(True, source="called"),
             [],
-            features=self.features(),
+            features=features,
             now=time.time(),
-            max_images=0,
             texts=settings.texts,
             facts=settings.memory,
             diary=diary_text(self.store, chat, time.time()) if settings.memory else "",
@@ -1152,6 +1199,8 @@ class ReadTheRoom(Star):
         req.system_prompt = f"{req.system_prompt or ''}\n\n{built.rules}".strip()
         req.contexts = self._contexts(req, built.log)
         self._drop_redundant(req)
+        if req.func_tool is not None and not features.look:
+            req.func_tool.remove_tool(LOOK_TOOL)
 
     @staticmethod
     def _contexts(req: ProviderRequest, log: str) -> list[dict[str, Any]]:
@@ -1198,15 +1247,22 @@ class ReadTheRoom(Star):
 
     @filter.on_using_llm_tool()
     async def note_tool(self, event: AstrMessageEvent, tool: Any, tool_args: Any):
-        """Let the page show what the model is using right now.
+        """Let the page show what the model is using, right now and later.
 
         Args:
             event: The event that carries the reply.
             tool: The tool that is about to run.
             tool_args: Its arguments.
         """
-        if (run := event.get_extra(RUN_KEY)) is not None:
-            run.data["tool"] = tool.name
+        if (run := event.get_extra(RUN_KEY)) is None:
+            return
+        run.data["tool"] = tool.name
+        asked = {
+            key: value[:MAX_ARGUMENT] if isinstance(value, str) else value
+            for key, value in (tool_args or {}).items()
+        }
+        run.data.setdefault("calls", []).append({"name": tool.name, "args": asked})
+        run.data["tool_since"] = time.monotonic()
 
     @filter.on_llm_tool_respond()
     async def forget_tool(
@@ -1220,8 +1276,13 @@ class ReadTheRoom(Star):
             tool_args: Its arguments.
             tool_result: What it returned.
         """
-        if (run := event.get_extra(RUN_KEY)) is not None:
-            run.data.pop("tool", None)
+        if (run := event.get_extra(RUN_KEY)) is None or not run.data.get("calls"):
+            return
+        run.data.pop("tool", None)
+        run.data["calls"][-1] |= {
+            "seconds": round(time.monotonic() - run.data["tool_since"], 1),
+            "result": result_text(tool_result)[:MAX_RESULT],
+        }
 
     @filter.on_llm_response(priority=200000)
     async def keep_response(self, event: AstrMessageEvent, response: LLMResponse):
@@ -1273,14 +1334,9 @@ class ReadTheRoom(Star):
             # Between tool calls too, not only before the final answer.
             run.data["thinking"] = "\n\n".join(dict.fromkeys(thinking))
         run.data["lookups"] = list(
-            dict.fromkeys(
-                [
-                    *earlier,
-                    *tool_lookups(run_context.messages),
-                    *run.data.get("lookups", []),
-                ]
-            )
+            dict.fromkeys([*earlier, *run.data.get("lookups", [])])
         )
+        run.data["opened"] = tool_lookups(run_context.messages)
 
     @filter.on_decorating_result(priority=350)
     async def compose(self, event: AstrMessageEvent):
@@ -1312,6 +1368,7 @@ class ReadTheRoom(Star):
         others = [c for c in result.chain if not isinstance(c, Plain)]
         reply = self._parse(run, text)
         run.data["reply"] = reply
+        self._fix_captions(run, reply.fixes)
         if reply.silent:
             run.data.setdefault("state", "silent")
             result.chain = []
@@ -1334,7 +1391,7 @@ class ReadTheRoom(Star):
             text,
             bot=settings.bot,
             names=name_index(view.members, view.log.labels),
-            features=self.features(),
+            features=self.features(run.chat),
             numbers={message.no for message in view.messages},
         )
         # Someone among those being answered took their message back.
@@ -1354,6 +1411,25 @@ class ReadTheRoom(Star):
             # Joining in with the same words again is worse than silence.
             reply.silent = True
         return reply
+
+    def _fix_captions(self, run: Run, fixes: list[Fix]) -> None:
+        """Take over better descriptions of pictures the model saw for itself.
+
+        What the user wrote stays.
+        """
+        for fix in fixes:
+            keys = {
+                seen.key
+                for seen in run.data.get("seen", [])
+                if seen.number == fix.number and fix.place in (0, seen.place)
+            }
+            row = self.store.image(keys.pop()) if len(keys) == 1 else None
+            caption = clean_caption(fix.text)
+            if row is None or row["edited"] == BY_USER or caption == row["caption"]:
+                continue
+            self.store.set_caption(row["key"], caption, edited=BY_BOT)
+            run.data.setdefault("fixed", []).append(fix.number)
+            logger.info(f"[{run.chat}] Corrected the description of #{fix.number}")
 
     def _chain(self, event: AstrMessageEvent, run: Run, text: str) -> list[Any]:
         """Text with quotes and mentions as message components."""
@@ -1491,6 +1567,8 @@ class ReadTheRoom(Star):
         else:
             state = "error"
             run.data.setdefault("error", "没有发出任何消息")
+        if state in ("error", "timeout") and run.called and not self.closing:
+            self._spawn(self._own_up(run, event.bot))
         stats = {f"reply_{k}": v for k, v in run.data.get("stats", {}).items()}
         if sent:
             stats["wait"] = round(run.data["sent_at"] - run.first_seen, 1)
@@ -1520,12 +1598,35 @@ class ReadTheRoom(Star):
                     "thinking": run.data.get("thinking", ""),
                     "error": run.data.get("error", ""),
                     "lookups": run.data.get("lookups", []),
+                    "calls": run.data.get("calls", []),
+                    "fixed": run.data.get("fixed", []),
                 },
             )
         except Exception as error:
             logger.error(f"Could not log a reply: {error}", exc_info=True)
         finally:
             run.done.set()
+
+    async def _own_up(self, run: Run, bot: Any) -> None:
+        """Show whoever called that their message was seen, though no answer comes."""
+        target = next(
+            (
+                target
+                for target in reversed(run.targets)
+                if target.mid
+                and not target.recalled
+                and (not run.calls or target.no in run.calls)
+            ),
+            None,
+        )
+        if target is None or self.muted_until(run.chat) > time.time():
+            return
+        try:
+            await qq.sign(bot, run.chat, target.mid)
+        except Exception as error:
+            logger.warning(f"[{run.chat}] Could not react to #{target.no}: {error}")
+            return
+        self.store.update_decision(run.decision.log, stats={"signed": target.no})
 
     # ---- the bot's own messages ----
 
@@ -1547,7 +1648,8 @@ class ReadTheRoom(Star):
         run = run if run is not None and run.chat == chat else None
         note = ""
         if run is not None and not run.data.get("sent"):
-            note = note_text(run.data.get("lookups", []))
+            looked = (*run.data.get("lookups", []), *run.data.get("opened", []))
+            note = note_text([*looked, *run.data.get("looked", [])])
         message = Message(
             chat=chat,
             uid="",
@@ -1570,6 +1672,7 @@ class ReadTheRoom(Star):
         if run is not None:
             run.data.setdefault("sent", []).append(message)
             run.data.setdefault("sent_at", time.monotonic())
+            self.loop_of(chat).answered(run)
         if any(data for _, data in pictures):
             self._spawn(self._keep_own_images(message, pictures, caption))
 
@@ -1768,6 +1871,12 @@ class ReadTheRoom(Star):
 
     # ---- tools for the model ----
 
+    def _chat_here(self, event: AstrMessageEvent) -> str:
+        """The chat a tool is used in, also by a scheduled task."""
+        if qq.raw_event(event) is not None:
+            return self.chat_of(event)
+        return event.unified_msg_origin
+
     @filter.llm_tool(name="search_chat")
     async def search_chat(
         self,
@@ -1787,9 +1896,7 @@ class ReadTheRoom(Star):
             around(number): 填一条消息的编号，看它前后各 20 条。不用就填 0。
             page(number): 第几页，从 1 开始。
         """
-        chat = event.unified_msg_origin
-        if qq.raw_event(event) is not None:
-            chat = self.chat_of(event)
+        chat = self._chat_here(event)
         return look_up(
             self.store,
             chat,
@@ -1801,6 +1908,85 @@ class ReadTheRoom(Star):
             page=int(page or 1),
             now=time.time(),
         )
+
+    @filter.llm_tool(name=LOOK_TOOL)
+    async def look_at_picture(
+        self,
+        event: AstrMessageEvent,
+        number: int = 0,
+        which: int = 0,
+        part: int = 0,
+        person: str = "",
+    ):
+        """亲眼看聊天里的一张图，或者某个群友的头像。聊天记录里的 [图片：…] 是看图的程序写的一句话，会漏掉东西，也会认错字。有人问到说明里没写的细节、说你看错了，或者大家说的和说明对不上时，先看一眼再说。说明已经够用、图已经附在后面了，就不用再看。
+
+        Args:
+            number(number): 图在哪条消息里，填编号，就是聊天记录里 # 后面的数字。看头像就填 0。
+            which(number): 那条消息里有好几张图时，填第几张，表情包也算。只有一张就填 0。
+            part(number): 第一次看填 0。长图想接着看后面，或者想放大一角，按上次告诉你的数字填。
+            person(string): 要看谁的头像，填名字或 QQ 号。看聊天里的图就留空。
+        """
+        if not self.settings.look:
+            return "没看：看图的功能关着。"
+        looks = int(event.get_extra(LOOKS_KEY) or 0) + 1
+        event.set_extra(LOOKS_KEY, looks)
+        if looks > MAX_LOOKS:
+            return f"这次已经看了 {MAX_LOOKS} 回，不能再看了。就按看到的说，没看清的照实说。"
+        chat, run = self._chat_here(event), event.get_extra(RUN_KEY)
+        if str(person or "").strip():
+            answer, looked = await self._look_at_avatar(chat, str(person))
+        else:
+            wanted = int(number or 0)
+            message = self.store.by_no(chat, wanted)
+            if message is not None and message.id in self.fetching:
+                await asyncio.wait([self.fetching[message.id]], timeout=IMAGE_WAIT)
+            answer = await asyncio.to_thread(
+                look_at,
+                self.store,
+                self.captioner.files,
+                chat,
+                wanted,
+                which=int(which or 0),
+                part=int(part or 0),
+            )
+            looked = f"看了 #{wanted} 的原图"
+        if not answer.views:
+            return answer.text
+        if run is not None:
+            run.data.setdefault("seen", []).extend(answer.seen)
+            run.data.setdefault("looked", []).append(looked)
+        return CallToolResult(
+            content=[
+                TextContent(type="text", text=answer.text),
+                *(
+                    ImageContent(
+                        type="image",
+                        data=base64.b64encode(view).decode(),
+                        mimeType="image/jpeg",
+                    )
+                    for view in answer.views
+                ),
+            ]
+        )
+
+    async def _look_at_avatar(self, chat: str, person: str) -> tuple[Answer, str]:
+        """Fetch somebody's avatar, and say for the log that it was looked at."""
+        uid, name = find_face(self.store, chat, person, self.settings_of(chat).bot)
+        if not uid:
+            return Answer(name), ""
+        path, url = "", AVATAR_URL.format(uid=uid)
+        try:
+            path = await asyncio.wait_for(download_image_by_url(url), DOWNLOAD_TIMEOUT)
+            look = await asyncio.to_thread(look_closely, Path(path))
+        except Exception as error:
+            logger.warning(f"[{chat}] Could not fetch an avatar: {error}")
+            return Answer("头像没拿到，照实说就行。"), ""
+        finally:
+            if path:
+                Path(path).unlink(missing_ok=True)
+        # With the link, AstrBot's own tool can send it when somebody wants that.
+        text = f"这是{name}现在的 QQ 头像，链接是 {url} 。{prompts.LOOKED}"
+        return Answer(text, look.views), f"看了{name}的头像"
 
     @filter.llm_tool(name="recall_message")
     async def recall_message(self, event: AstrMessageEvent, number: int):
@@ -1935,6 +2121,15 @@ def message_text(message: Any) -> str:
         elif kind == "image_url":
             pieces.append("[图片原图]")
     return "\n".join(pieces)
+
+
+def result_text(result: Any) -> str:
+    """What a tool answered, with pictures as markers."""
+    return "\n".join(
+        part.text if part.type == "text" else "[图片]"
+        for part in getattr(result, "content", None) or []
+        if part.type in ("text", "image")
+    )
 
 
 def thoughts(message: Any) -> list[str]:

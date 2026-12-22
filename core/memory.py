@@ -23,7 +23,7 @@ from . import prompts
 from .context import View
 from .people import Member, clean_name, hear_names, mentioned, name_notes
 from .render import day_key
-from .store import EXPIRED, FULL, LEARN, PAGE, TIDY, Dropped, Store
+from .store import EXPIRED, FULL, LEARN, PAGE, REWORDED, TIDY, Dropped, Store
 
 MAX_FACTS = 12
 # Until the next clean-up decides what matters least there may be this many.
@@ -344,6 +344,12 @@ def parse_memory(text: str) -> Learned:
             sound = change.text or change.until or isinstance(value, str)
             if str(number).isdigit() and sound:
                 fixes.setdefault(uid, {})[int(number)] = change
+    for uid, days in by_person("until", dict).items():
+        for number, day in days.items():
+            until = wording({"until": day}).until
+            if str(number).isdigit() and until:
+                known = fixes.setdefault(uid, {})
+                known.setdefault(int(number), Wording("")).until = until
     for uid, reasons in by_person("drop", dict).items():
         for number, reason in reasons.items():
             if str(number).isdigit():
@@ -374,29 +380,32 @@ def revise_facts(
         facts: Stored facts. Pinned ones always stay, word for word.
         changes: New wording by the present one; an empty one deletes the fact.
         new: Facts to add.
-        source: First and last number of the messages they come from; without
-            it, reworded facts keep where they are from.
+        source: First and last number of the messages they come from.
         now: Current time.
         why: Why facts are deleted, see ``core.store``.
         drops: Most facts to delete because the model said so.
         room: Most facts to keep besides the pinned ones.
 
     Returns:
-        The facts to store, and those that are gone.
+        The facts to store, and those that are gone. What a reworded one said
+        before is among them: the new wording may have lost something.
     """
-    result, gone = [], []
+    result, gone, before = [], [], []
     for fact in facts:
         change = changes.get(fact["text"])
         if fact.get("pinned") or change is None:
             result.append(fact)
         elif change.text:
-            fact = {**fact, "until": change.until or fact.get("until")}
             if change.text != fact["text"]:
-                fact |= {"text": change.text, "ts": now}
-                if source is not None:
-                    # Where it was first heard is still worth a look.
-                    first = fact.get("first") or fact.get("from")
-                    fact |= {"from": source, "first": first}
+                before.append(Dropped(fact, REWORDED))
+                # Where it was first heard is still worth a look.
+                first = fact.get("first") or fact.get("from")
+                fact = {**fact, "ts": now, "from": source, "first": first}
+            fact = {
+                **fact,
+                "text": change.text,
+                "until": change.until or fact.get("until"),
+            }
             result.append({key: value for key, value in fact.items() if value})
         elif len(gone) < drops:
             gone.append(Dropped(fact, why, change.why))
@@ -409,7 +418,7 @@ def revise_facts(
     # The oldest go first when there is no more room.
     free = [fact for fact in result if not fact.get("pinned")]
     crowded = free[: max(0, len(free) - room)]
-    gone += [Dropped(fact, FULL) for fact in crowded]
+    gone += [*before, *(Dropped(fact, FULL) for fact in crowded)]
     return [f for f in result if not any(f is other for other in crowded)], gone
 
 
@@ -492,6 +501,9 @@ def apply_tidy(
 ) -> tuple[int, int]:
     """Store what is left after the daily clean-up.
 
+    It deletes and sets last days, but never rewords: nothing new was said, so
+    a fact could only lose something.
+
     Args:
         store: The database.
         chat: Chat ID.
@@ -505,7 +517,13 @@ def apply_tidy(
     Raises:
         ValueError: The model wants to delete so much that it must be wrong.
     """
-    changes = {uid: _numbered(asked, learned, uid) for uid in asked.facts}
+    changes = {
+        uid: {
+            text: Wording(text, change.until) if change.text else change
+            for text, change in _numbered(asked, learned, uid).items()
+        }
+        for uid in asked.facts
+    }
     total = sum(map(len, asked.facts.values()))
     drops = sum(not one.text for fixes in changes.values() for one in fixes.values())
     if total >= SOME_FACTS and drops > total * MOST_TIDIED:

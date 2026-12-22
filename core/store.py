@@ -120,14 +120,16 @@ BY_USER, BY_BOT = 1, 2
 MAX_TRIES = 3
 # Why a fact is gone: somebody asked for it in the chat or removed it on the
 # page, a round of remembering or the daily clean-up let go of it, its last day
-# is over, or there was no more room.
-ASKED, PAGE, LEARN, TIDY, EXPIRED, FULL = (
+# is over, or there was no more room. Or it goes on in other words and this is
+# what it said before.
+ASKED, PAGE, LEARN, TIDY, EXPIRED, FULL, REWORDED = (
     "asked",
     "page",
     "learn",
     "tidy",
     "expired",
     "full",
+    "reworded",
 )
 # What people removed themselves is never remembered again.
 UNWANTED = (ASKED, PAGE)

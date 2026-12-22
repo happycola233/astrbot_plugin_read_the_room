@@ -140,16 +140,45 @@ def test_a_correction_replaces_the_fact_even_a_pinned_one():
 def test_a_clean_up_lets_go_of_trifles_and_says_why():
     store = knowing("养猫", "吃了面", "在读大三", "也养着猫")
     drop = {WANG: {"2": "琐事", "4": "重复"}}
-    asked = tidy(store, drop=drop, fix={WANG: {"1": "养了一只猫", "3": {"until": "x"}}})
+    until = {WANG: {"1": "以后", "2": "2026-06-30", "3": "2026-06-30", "9": ""}}
+    asked = tidy(store, drop=drop, until=until)
     assert "2. 吃了面" in asked.prompt and "，留过）" not in asked.prompt
-    assert texts(store) == ["养了一只猫", "在读大三"]
-    kept = store.members(CHAT, [WANG])[0]["facts"][0]
-    assert kept["from"] == [1, 2] and kept["ts"] == 99.0
+    # What stays is not new, only its last day is.
+    assert store.members(CHAT, [WANG])[0]["facts"] == [
+        fact("养猫"),
+        fact("在读大三", until="2026-06-30"),
+    ]
     gone = [
         (row["fact"]["text"], row["why"], row["note"]) for row in store.dropped(CHAT)
     ]
     assert sorted(gone) == [("也养着猫", "tidy", "重复"), ("吃了面", "tidy", "琐事")]
     # It was no wish of anybody, so it may be remembered again.
+    assert not store.unwanted(CHAT)
+
+
+def test_a_clean_up_never_rewords():
+    store = knowing("自己做了个记账网页，能多端同步", "记账网页开源了")
+    merged = {"text": "记账网页开源了，多端", "until": "2026-06-30"}
+    until = {WANG: {"2": "2026-07-31"}}
+    tidy(store, fix={WANG: {"1": merged, "2": "开源了"}}, until=until)
+    assert texts(store) == ["自己做了个记账网页，能多端同步", "记账网页开源了"]
+    known = store.members(CHAT, [WANG])[0]["facts"]
+    assert [f["until"] for f in known] == ["2026-06-30", "2026-07-31"]
+    assert not store.dropped(CHAT)
+
+
+def test_what_a_fact_said_before_can_be_brought_back():
+    store = knowing("养猫", "会修车", "吃了面", "在读大三", "爱喝茶")
+    drop = {WANG: {"2": "", "3": "", "4": "", "5": ""}}
+    learn(store, fix={WANG: {"1": "养了两只猫"}}, drop=drop)
+    # It does not count as one of the few that may be deleted at once.
+    assert texts(store) == ["养了两只猫", "爱喝茶"]
+    known = store.members(CHAT, [WANG])[0]["facts"][0]
+    assert known["from"] == [3, 4] and known["first"] == [1, 2]
+    rows = {row["fact"]["text"]: row for row in store.dropped(CHAT)}
+    assert rows["养猫"]["why"] == "reworded" and rows["养猫"]["fact"] == fact("养猫")
+    assert rows["会修车"]["why"] == "learn"
+    # Nobody asked for it to be forgotten.
     assert not store.unwanted(CHAT)
 
 

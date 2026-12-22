@@ -1135,6 +1135,7 @@ const GONE = {
   tidy: "清理时删的",
   expired: "过期了",
   full: "太多了，先去掉最早的",
+  reworded: "整理时换了说法，这是旧的",
 };
 
 async function openDropped() {

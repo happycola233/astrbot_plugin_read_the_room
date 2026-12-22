@@ -63,13 +63,13 @@ def mark_forwarded(parts: list[Part], self_id: str) -> None:
 
 
 async def nickname(bot: Any, group_id: Any, uid: str) -> str:
-    """What QQ calls a member of a group, or an empty string."""
+    """What QQ calls somebody, or an empty string; private chats have no group."""
+    action, where = "get_stranger_info", {}
+    if group_id:
+        action, where = "get_group_member_info", {"group_id": int(group_id)}
     try:
         info = await asyncio.wait_for(
-            bot.call_action(
-                "get_group_member_info", group_id=int(group_id), user_id=int(uid)
-            ),
-            NAME_TIMEOUT,
+            bot.call_action(action, **where, user_id=int(uid)), NAME_TIMEOUT
         )
     except Exception as error:
         logger.warning(f"Could not ask for the name of someone: {error}")

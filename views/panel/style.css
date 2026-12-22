@@ -1152,6 +1152,8 @@ button.pic:hover {
 /* A picture in the message list, with what the models read below it. */
 .shot {
   display: grid;
+  /* Lets the picture shrink with a narrow bubble. */
+  grid-template-columns: minmax(0, auto);
   gap: 4px;
   justify-items: start;
   width: fit-content;
@@ -1475,10 +1477,17 @@ button.pic:hover {
   font-variant-numeric: tabular-nums;
 }
 
-.to-end {
+/* Buttons over the end of the list. */
+.floats {
   position: absolute;
   bottom: 54px;
   left: 50%;
+  display: flex;
+  gap: 8px;
+  transform: translateX(-50%);
+}
+
+.floats button {
   display: inline-flex;
   gap: 6px;
   align-items: center;
@@ -1486,12 +1495,17 @@ button.pic:hover {
   color: var(--on-primary);
   font-size: 13px;
   font-weight: 500;
+  white-space: nowrap;
   background: var(--primary);
   border-radius: 99px;
-  transform: translateX(-50%);
 }
 
-.to-end .ico {
+.floats .soft {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--primary) 22%, var(--raised));
+}
+
+.floats .ico {
   width: 14px;
   height: 14px;
 }
@@ -1519,6 +1533,23 @@ button.pic:hover {
 .line.marked .bubble,
 .poke.marked span {
   outline: 2px solid var(--primary);
+}
+
+/* Where a quote led to. */
+.line.spot .bubble,
+.poke.spot span {
+  animation: spot 2s ease-out;
+}
+
+@keyframes spot {
+  0%,
+  45% {
+    outline: 3px solid var(--primary);
+  }
+
+  100% {
+    outline: 3px solid transparent;
+  }
 }
 
 .line.follows .avatar,
@@ -1612,14 +1643,85 @@ button.pic:hover {
   background: color-mix(in srgb, var(--text) 18%, transparent);
 }
 
+/* The message somebody answers: a grey box on top of the bubble, like QQ's. */
 .quote {
-  display: block;
-  margin: 2px 0 5px;
-  padding: 4px 10px;
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  margin: 3px 0 7px;
+  padding: 7px 12px 8px;
   color: var(--muted);
   font-size: 13px;
+  line-height: 1.5;
   background: var(--hover);
-  border-radius: 9px;
+  border-radius: 10px;
+  transition: background-color 0.16s;
+}
+
+button.quote:hover {
+  background: var(--press);
+}
+
+.quote .by {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--faint);
+  font-size: 12px;
+}
+
+.quote .by b {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quote .by time {
+  font-variant-numeric: tabular-nums;
+}
+
+.quote .by .ico {
+  width: 13px;
+  height: 13px;
+  margin-left: auto;
+}
+
+button.quote:hover .ico {
+  color: var(--ink);
+}
+
+.quote .what {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.quote .pic {
+  display: inline;
+  padding: 0;
+  background: none;
+}
+
+.quote .pic .ico {
+  margin-right: 5px;
+}
+
+.quote .thumbs {
+  display: flex;
+  gap: 6px;
+}
+
+.quote .thumb {
+  height: 56px;
+  overflow: hidden;
+  background: var(--hover);
+  border-radius: 6px;
+}
+
+.quote .thumb img {
+  object-fit: cover;
 }
 
 .note {
@@ -1658,9 +1760,9 @@ button.pic:hover {
 .poke span {
   display: inline-block;
   max-width: 100%;
-  padding: 3px 13px;
-  background: var(--hover);
-  border-radius: 99px;
+  padding: 3px 11px;
+  background: color-mix(in srgb, var(--raised) 55%, transparent);
+  border-radius: 14px;
 }
 
 .poke b {
@@ -1675,11 +1777,30 @@ button.pic:hover {
   font-variant-numeric: tabular-nums;
 }
 
-.poke :is(img, .ico) {
-  width: 16px;
-  height: 16px;
-  vertical-align: -3px;
+.poke i {
+  font-style: normal;
+}
+
+/* As large next to the words as QQ draws them. */
+.poke img {
+  width: 1.35em;
+  height: 1.35em;
+  margin: 0 3px;
+  vertical-align: -0.35em;
   object-fit: contain;
+}
+
+/* From 「创意玩法」. It moves and says itself what was done, so the words are
+   only there when it does not load. */
+.poke .effect {
+  width: 3.5em;
+  height: 1.17em;
+  margin: 0 6px 0 4px;
+  vertical-align: -0.28em;
+}
+
+.poke .effect + i {
+  display: none;
 }
 
 .forward {

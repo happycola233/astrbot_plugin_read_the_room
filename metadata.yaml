@@ -1,7 +1,7 @@
 name: astrbot_plugin_read_the_room
 display_name: 读空气
 desc: 让机器人像群友一样聊天：看懂上下文和图片，自己判断什么时候开口，记得自己说过什么、群友是谁。带管理页面，能看到每一次为什么回、为什么不回，还有群聊统计。
-version: v1.4.0
+version: v1.4.1
 author: happycola233
 repo: https://github.com/happycola233/astrbot_plugin_read_the_room
 astrbot_version: ">=4.30.0"

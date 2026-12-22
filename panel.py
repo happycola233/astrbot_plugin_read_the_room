@@ -61,6 +61,9 @@ USAGE_DAYS = 30
 MAX_DIARY = 3000
 # Most characters of one message when a merged forward is opened.
 FORWARD_TEXT = 3000
+# And of a message that is quoted. The page shows three lines of it at most
+# and leads to the whole one.
+QUOTE_TEXT = 300
 COMPANIONS = (
     ("astrbot_plugin_qq_message_plus", "QQ 消息增强", "把分段和小黄脸变成真的 QQ 消息"),
     ("astrbot_plugin_stealer", "表情包小偷", "提供表情包"),
@@ -475,6 +478,19 @@ class Panel:
                 "recalled": message.recalled,
             }
 
+        def pictures(message: Message) -> list[dict[str, Any]]:
+            return [self._shape(p) for p in message.parts if p.get("t") == "image"]
+
+        def quote(message: Message) -> dict[str, Any] | None:
+            """What a message answers, without a number when that was never seen."""
+            if not message.reply_to:
+                return None
+            found = view.quoted.get(message.reply_to)
+            if found is None:
+                return {"no": 0}
+            shown = line(found, QUOTE_TEXT)
+            return {**shown, "ts": found.ts, "images": pictures(found)}
+
         def drawn(message: Message) -> dict[str, Any]:
             """What the page draws itself instead of showing it as text."""
             forwards = [p for p in message.parts if p.get("t") == "forward"]
@@ -499,14 +515,8 @@ class Panel:
                 "recalled_by": names.get(message.recalled_by, message.recalled_by),
                 "note": message.note,
                 "decision": links.get(message.no, 0),
-                "quote": line(view.quoted[message.reply_to], 60)
-                if message.reply_to in view.quoted
-                else None,
-                "images": [
-                    self._shape(part)
-                    for part in message.parts
-                    if part.get("t") == "image"
-                ],
+                "quote": quote(message),
+                "images": pictures(message),
             }
             for message in view.messages
         ]
@@ -525,7 +535,8 @@ class Panel:
             "action": part["action"],
             "target": view.log.bot_name if part.get("self") else target,
             "suffix": part.get("suffix") or "",
-            "img": part.get("img") or "",
+            # QQ names its pictures without encryption, but has them with it.
+            "img": str(part.get("img") or "").replace("http://", "https://", 1),
             "count": part.get("count") or 1,
         }
 

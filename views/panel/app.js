@@ -132,6 +132,8 @@ const state = {
   filter: { q: "", uid: "", kind: "", day: "" },
   // Numbers of the messages to show: { first, last }, with one to mark.
   range: null,
+  // Where one was before following a quote, the latest last.
+  trail: [],
   memory: null,
   memoryQuery: "",
   images: null,
@@ -776,6 +778,9 @@ async function openDecision(id) {
 
 const filtered = () => Boolean(state.range) || Object.values(state.filter).some(Boolean);
 
+// The messages before and after one, with that one marked.
+const around = (no) => ({ first: Math.max(1, no - 30), last: no + 15, mark: no });
+
 // Leads to the original messages, with some context around a single one.
 const messagesLink = (text, first, last = 0, tone = "link") =>
   `<button type="button" class="${tone}" data-do="show-messages" data-first="${first}" data-last="${last}" title="看当时的原文">${text}</button>`;
@@ -785,6 +790,42 @@ const chatQuery = () => {
   if (state.range) return { chat: state.chat, from: state.range.first, to: state.range.last };
   return { chat: state.chat, ...wanted };
 };
+
+// The message somebody answers, as QQ shows it: who and when, then what.
+// It leads to the message itself.
+function quoteHtml(quote, day) {
+  if (!quote) return "";
+  if (!quote.no) return `<span class="quote">引用的那条没有记录</span>`;
+  const when = `${dayName(quote.ts) === day ? "" : `${dayName(quote.ts)} `}${clock(quote.ts)}`;
+  const images = quote.images.map((image) => (image.size ? image : null));
+  let index = 0;
+  const text = quote.text.replace(PICTURE, (label) => (images[index++] ? "" : label)).trim();
+  const thumbs = images
+    .filter(Boolean)
+    .slice(0, 4)
+    .map(({ key, size: [width, height] }) => {
+      const wide = Math.round(Math.min(120, Math.max(36, (56 * width) / height)));
+      return `<i class="thumb" style="width:${wide}px" ${preview(key)}>${previewImage(key)}</i>`;
+    })
+    .join("");
+  return `<button type="button" class="quote" data-do="to-quoted" data-to="${quote.no}" title="看原消息">
+    <span class="by"><b>${esc(quote.name.replace(/\(你\)$/, ""))}</b><time>${when}</time>${quote.recalled ? "已撤回" : ""}${icon("jump")}</span>${
+      thumbs ? `<span class="thumbs">${thumbs}</span>` : ""
+    }${text ? `<span class="what">${messageHtml(text)}</span>` : ""}</button>`;
+}
+
+// QQ's own pictures for pokes, for the few that come without an address.
+const POKES = { 拍了拍: 1, 亲了亲: 3, 抱了抱: 5, 喷了喷: 7, 揉了揉: 8, 捏了捏: 9, 踢了踢: 10 };
+
+// One line as QQ shows it. A picture from 「创意玩法」 says itself what was done.
+function pokeHtml({ action, target, suffix, img, count }, name) {
+  const source = img || `https://tianquan.gtimg.cn/nudgeaction/item/${POKES[action] || 0}/expression.jpg`;
+  const effect = source.includes("/nudgeeffect/");
+  const picture = `<img ${effect ? 'class="effect" ' : ""}src="${esc(source)}" alt="${effect ? esc(action) : ""}" referrerpolicy="no-referrer" />`;
+  return `<span><b>${esc(name)}</b>${picture}<i>${esc(action)}</i><b>${esc(target === name ? "自己" : target || "群友")}</b>${esc(suffix)}${
+    count > 1 ? `<em>× ${count}</em>` : ""
+  }</span>`;
+}
 
 async function loadChat() {
   const answer = await bridge.apiGet("messages", chatQuery());
@@ -852,9 +893,6 @@ function chatRow(item, previous) {
   const follows = !gap && !previous.poke && previous.uid === item.uid && previous.self === item.self;
   const name = item.name.replace(/\(你\)$/, "");
   const who = item.self ? "" : `昵称：${item.nick}\nQQ：${item.uid}`;
-  const quote = item.quote
-    ? `<span class="quote">${esc(item.quote.name.replace(/\(你\)$/, ""))}：${messageHtml(item.quote.text)}${item.quote.recalled ? "（已撤回）" : ""}</span>`
-    : "";
   const why = item.decision
     ? `<button type="button" class="btn icon subtle small" data-do="decision" data-id="${item.decision}" title="${item.self ? "为什么说这句" : "它当时怎么想的"}" aria-label="${item.self ? "为什么说这句" : "它当时怎么想的"}">${icon("why")}</button>`
     : "";
@@ -868,15 +906,14 @@ function chatRow(item, previous) {
   if (item.note) notes.push([item.self ? "search" : "check", item.note.replace(/^你当时真的查过，上面的话是照查到的内容说的：|^你当时查过：/, "")]);
   const marked = state.range?.mark === item.no;
   if (item.poke) {
-    const { action, target, suffix, img, count } = item.poke;
-    return `${head}<p class="poke${marked ? " marked" : ""}" title="#${item.no}，${clock(item.ts)}"><span><b>${esc(name)}</b> ${/^https:/.test(img) ? `<img src="${esc(img)}" alt="" referrerpolicy="no-referrer" />` : icon("poke")} ${esc(action)}<b>${esc(target === name ? "自己" : target || "群友")}</b>${esc(suffix)}${count > 1 ? `<em>× ${count}</em>` : ""}</span></p>`;
+    return `${head}<p class="poke${marked ? " marked" : ""}" data-no="${item.no}" title="#${item.no}，${clock(item.ts)}">${pokeHtml(item.poke, name)}</p>`;
   }
   const drawn = item.forwards?.length || item.images.some((image) => image.size);
   const bare = !item.quote && drawn && !item.text.replace(PICTURE, "").trim();
-  return `${head}<div class="line ${item.self ? "self" : ""} ${follows && !marked ? "follows" : ""} ${item.recalled ? "recalled" : ""} ${marked ? "marked" : ""}">
+  return `${head}<div class="line ${item.self ? "self" : ""} ${follows && !marked ? "follows" : ""} ${item.recalled ? "recalled" : ""} ${marked ? "marked" : ""}" data-no="${item.no}">
     ${avatar(name, item.self ? currentChat()?.bot : item.uid)}
     <div class="said-by"><b title="${esc(who)}">${esc(name)}</b><em>#${item.no}</em></div>
-    <div class="bubble${bare ? " bare" : ""}" title="#${item.no}，${clock(item.ts)}">${quote}${item.text ? messageHtml(item.text, item.images, state.filter.q) : ""}${(item.forwards || []).map((forward) => forwardCard(forward, item.no, state.filter.q)).join("")}</div>${why}
+    <div class="bubble${bare ? " bare" : ""}" title="#${item.no}，${clock(item.ts)}">${quoteHtml(item.quote, day)}${item.text ? messageHtml(item.text, item.images, state.filter.q) : ""}${(item.forwards || []).map((forward) => forwardCard(forward, item.no, state.filter.q)).join("")}</div>${why}
     ${notes.map(([name, text]) => `<p class="note">${icon(name)}<span>${esc(text)}</span></p>`).join("")}
   </div>`;
 }
@@ -936,17 +973,95 @@ function renderChat(keep = "end") {
     </div>
     <section class="card chat">
       <div class="log" id="log" role="region" aria-label="消息" tabindex="-1"></div>
-      <button class="to-end" id="to-end" type="button" data-do="to-end" hidden>${icon("down")}有新消息</button>
+      <div class="floats">
+        <button class="soft" id="back" type="button" data-do="back" hidden>${icon("undo")}回到刚才那条</button>
+        <button id="to-end" type="button" data-do="to-end" hidden>${icon("down")}有新消息</button>
+      </div>
       <div class="doing state" id="doing"></div>
     </section>
     <p class="fine under">${count}模型看到的不是图，是图下面那行说明。</p>`;
   const log = $("log");
   log.addEventListener("scroll", () => {
     if (log.scrollHeight - log.scrollTop - log.clientHeight < 60) $("to-end").hidden = true;
+    renderBack();
   });
   renderLog(keep === "here" ? "end" : keep);
   if (keep === "here") log.scrollTop = scrollTop;
+  renderBack();
   renderDoing();
+}
+
+// ---- from a quote to the message and back ----
+
+const rowOf = (no) => $("log")?.querySelector(`[data-no="${no}"]`);
+
+function inSight(row) {
+  const [log, { top, bottom }] = [$("log").getBoundingClientRect(), row.getBoundingClientRect()];
+  return bottom > log.top + 12 && top < log.bottom - 12;
+}
+
+// Bring a message into view and let it light up. Says whether it is there.
+function spot(no) {
+  const row = rowOf(no);
+  if (!row) return false;
+  const log = $("log");
+  const [box, place] = [log.getBoundingClientRect(), row.getBoundingClientRect()];
+  if (place.top < box.top || place.bottom > box.bottom) {
+    log.scrollTop += place.top - box.top - Math.max(0, (box.height - place.height) / 2);
+  }
+  row.classList.remove("spot");
+  // Starts again when it is still lit from the last time.
+  void row.offsetWidth;
+  row.classList.add("spot");
+  return true;
+}
+
+// The way back is only offered while the place one came from is out of sight.
+function renderBack() {
+  if (!$("back")) return;
+  const last = state.trail.at(-1);
+  const row = last && !last.list && rowOf(last.no);
+  if (row && inSight(row)) state.trail.pop();
+  $("back").hidden = !state.trail.length;
+}
+
+// What the list needs to look the same again later.
+const chatList = () => {
+  const { range, filter, chatLog, chatMore, chatNewer, chatStart, chatTotal, chatPage } = state;
+  return { range, filter, chatLog, chatMore, chatNewer, chatStart, chatTotal, chatPage };
+};
+
+async function toQuoted(from, to) {
+  if (rowOf(to)) {
+    state.trail.push({ no: from });
+    spot(to);
+    renderBack();
+    return;
+  }
+  const trail = [...state.trail, { no: from, list: chatList(), top: $("log").scrollTop }];
+  state.filter = { q: "", uid: "", kind: "", day: "" };
+  state.range = around(to);
+  const loading = show();
+  const mine = ticket;
+  await loading;
+  if (mine !== ticket) return;
+  state.trail = trail;
+  renderBack();
+}
+
+function goBack() {
+  const { no, list, top } = state.trail.pop();
+  if (list) {
+    // Whatever is still loading belongs to the list one leaves.
+    ticket += 1;
+    view.classList.remove("loading");
+    Object.assign(state, list);
+    renderChat();
+    $("log").scrollTop = top;
+  }
+  spot(no);
+  renderBack();
+  if (list) void catchUp();
 }
 
 const setStart = (button, undo) =>
@@ -1377,6 +1492,7 @@ const TABS = {
 // Load the current page and draw it; what is on screen stays until then.
 async function show(tab = state.tab, { fresh = false } = {}) {
   const mine = ++ticket;
+  state.trail = [];
   const changed = tab !== state.tab || fresh;
   state.tab = tab;
   renderTabs();
@@ -1488,9 +1604,11 @@ const actions = {
     const last = Number(button.dataset.last);
     for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
     state.filter = { q: "", uid: "", kind: "", day: "" };
-    state.range = last ? { first, last } : { first: Math.max(1, first - 30), last: first + 15, mark: first };
+    state.range = last ? { first, last } : around(first);
     return show("chat", { fresh: true });
   },
+  "to-quoted": (button) => toQuoted(Number(button.closest("[data-no]").dataset.no), Number(button.dataset.to)),
+  back: goBack,
   "leave-range": () => {
     state.range = null;
     return show();

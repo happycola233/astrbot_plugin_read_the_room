@@ -337,7 +337,9 @@ function forwardRows(items) {
         .join("");
       const said = item.text ? messageHtml(item.text, item.images) : "";
       const bare = item.images.some((image) => image.size) && !item.text.replace(PICTURE, "").trim();
-      return `${head}<div class="line${follows ? " follows" : ""}">${avatar(name, item.uid)}
+      // Forwards stored as mere text do not say which lines are the bot's own.
+      const uid = item.uid || (name === botName() ? currentChat()?.bot : "");
+      return `${head}<div class="line${follows ? " follows" : ""}">${avatar(name, uid)}
         <div class="said-by"><b>${esc(name)}</b></div>
         ${said ? `<div class="bubble${bare ? " bare" : ""}">${said}</div>` : ""}${nested}</div>`;
     })

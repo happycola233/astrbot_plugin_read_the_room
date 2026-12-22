@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta, timezone, tzinfo
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from .models import Message, Part
@@ -15,7 +16,10 @@ _zone: list[tzinfo] = [CST]
 # A pause at least this long gets its own line, so old topics look old.
 GAP_SECONDS = 30 * 60
 HISTORY_CHARS = 500
-FORWARD_CHARS = 700
+# A merged forward in the log the reply is written from, and elsewhere.
+FORWARD_CHARS = 2400
+FORWARD_SHORT = 700
+FORWARD_LINE = 300
 QUOTE_CHARS = 40
 
 
@@ -94,7 +98,58 @@ class Log:
             return f"{self.bot_name}(你)"
         return self.labels.get(message.uid) or clean_name(message.name)
 
-    def part(self, part: Part, *, limit: int = HISTORY_CHARS) -> str:
+    def name(self, item: dict[str, Any]) -> str:
+        """Who wrote a message inside a merged forward."""
+        if item.get("self"):
+            return f"{self.bot_name}(你)"
+        return self.labels.get(item["uid"]) or clean_name(item["name"])
+
+    def poke(self, part: Part, by_bot: bool) -> str:
+        """A poke in words: ``戳了戳你的脸``.
+
+        Args:
+            part: The poke.
+            by_bot: Whether the bot did it.
+        """
+        uid = str(part.get("uid") or "")
+        whom = self.labels.get(uid) or clean_name(str(part.get("name") or ""))
+        if part.get("self"):
+            whom = "自己" if by_bot else "你"
+        count = int(part.get("count") or 1)
+        times = f"，连着 {count} 下" if count > 1 else ""
+        return f"（{part.get('action')}{whom}{part.get('suffix')}{times}）"
+
+    def forward(self, part: Part, room: int) -> str:
+        """The messages inside a merged forward, one per line.
+
+        Args:
+            part: The forward.
+            room: Most characters to use; what does not fit is only counted.
+        """
+        items = part.get("items")
+        if items is None:
+            return clip(str(part.get("text") or ""), room)
+        lines: list[str] = []
+        used = 0
+        for index, item in enumerate(items):
+            said = "".join(
+                f"\n[转发的聊天记录：\n{self.forward(inner, max(FORWARD_LINE, room // 3))}\n]"
+                if inner.get("t") == "forward"
+                else self.part(inner, limit=FORWARD_LINE)
+                for inner in item["parts"]
+            ).strip()
+            line = f"{self.name(item)}：{said}"
+            line = re.sub(r"\n+", "\n  ", line)
+            if lines and used + len(line) > room:
+                lines.append(f"（后面还有 {len(items) - index} 条）")
+                break
+            used += len(line) + 1
+            lines.append(line)
+        return "\n".join(lines)
+
+    def part(
+        self, part: Part, *, limit: int = HISTORY_CHARS, by_bot: bool = False
+    ) -> str:
         """One part as text."""
         kind = part.get("t")
         if kind == "text":
@@ -128,13 +183,22 @@ class Log:
             text = str(part.get("text") or "")
             return f"[分享：{text}]" if text else "[分享卡片]"
         if kind == "forward":
-            text = clip(str(part.get("text") or ""), max(limit, FORWARD_CHARS))
+            if limit < FORWARD_LINE // 3:
+                # Quoted in a few words.
+                return "[转发的聊天记录]"
+            most = FORWARD_SHORT if limit < HISTORY_CHARS else FORWARD_CHARS
+            text = self.forward(part, max(limit, most))
             return f"[转发的聊天记录：\n{text}\n]" if text else "[转发的聊天记录]"
+        if kind == "poke":
+            return self.poke(part, by_bot)
         return str(part.get("text") or "")
 
     def body(self, message: Message, *, limit: int = HISTORY_CHARS) -> str:
         """Everything in a message as text, indented when it has many lines."""
-        text = "".join(self.part(part, limit=limit) for part in message.parts).strip()
+        text = "".join(
+            self.part(part, limit=limit, by_bot=message.is_self)
+            for part in message.parts
+        ).strip()
         return re.sub(r"\n+", "\n    ", text) or "（空消息）"
 
     def line(

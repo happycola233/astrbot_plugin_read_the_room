@@ -242,7 +242,8 @@ const previews = new Map();
 const asked = new Set();
 let wanted = [];
 let previewTimer = null;
-let previewWatcher = null;
+// One watcher for the page and one for the dialog on top of it.
+const previewWatchers = new Map();
 
 const previewImage = (key) => {
   const source = previews.get(key);
@@ -276,14 +277,14 @@ async function loadPreviews() {
 }
 
 // Load pictures shortly before they scroll into view.
-function watchPreviews(root) {
-  previewWatcher?.disconnect();
-  previewWatcher = new IntersectionObserver(
+function watchPreviews(root, box = view) {
+  previewWatchers.get(box)?.disconnect();
+  const watcher = new IntersectionObserver(
     (entries) => {
       for (const { target, isIntersecting } of entries) {
         const key = target.dataset.preview;
         if (!isIntersecting || !key) continue;
-        previewWatcher.unobserve(target);
+        watcher.unobserve(target);
         if (asked.has(key)) continue;
         asked.add(key);
         wanted.push(key);
@@ -293,7 +294,8 @@ function watchPreviews(root) {
     },
     { root, rootMargin: "500px 0px" },
   );
-  for (const box of view.querySelectorAll("[data-preview]")) previewWatcher.observe(box);
+  previewWatchers.set(box, watcher);
+  for (const picture of box.querySelectorAll("[data-preview]")) watcher.observe(picture);
 }
 
 // A picture in the message list: at most this big, never bigger than it is.
@@ -307,11 +309,63 @@ function pictureHtml({ key, sticker, size }, words, query) {
     <small class="${query ? "whole" : ""}" title="${esc(words)}">${highlight(words, query)}</small></span>`;
 }
 
+// A merged forward as QQ shows it: a card with the first lines. Pictures are
+// only named here and seen after opening it.
+function forwardCard({ title, count, items }, no, query) {
+  const rows = items
+    .map(({ name, text, forwards }) => {
+      const said = text.replace(PICTURE, (label) => `${label.slice(0, label.startsWith("[表情包") ? 4 : 3)}]`).replace(/\s+/g, " ");
+      const line = said + forwards.map(() => "[聊天记录]").join("");
+      return `<li>${highlight(name.replace(/\(你\)$/, "") || "群友", query)}: ${highlight(line, query)}</li>`;
+    })
+    .join("");
+  return `<button type="button" class="forward" data-do="forward" data-no="${no}">
+    <strong>${esc(title)}</strong><ul>${rows}</ul><span>查看 ${count} 条转发消息</span></button>`;
+}
+
+// The whole of it, drawn like the message list.
+function forwardRows(items) {
+  return items
+    .map((item, index) => {
+      const previous = items[index - 1];
+      const gap = item.ts && (!previous || item.ts - previous.ts > 900);
+      const head = gap ? `<h3>${dayName(item.ts)} ${clock(item.ts)}</h3>` : "";
+      const follows = !gap && previous && previous.uid === item.uid && previous.name === item.name;
+      const name = item.name.replace(/\(你\)$/, "") || "群友";
+      const nested = item.forwards
+        .map(({ title, count, items: inner }) => `<details class="nested"><summary>${icon("right")}${esc(title)}<small>${count} 条</small></summary>${forwardRows(inner)}</details>`)
+        .join("");
+      const said = item.text ? messageHtml(item.text, item.images) : "";
+      const bare = item.images.some((image) => image.size) && !item.text.replace(PICTURE, "").trim();
+      return `${head}<div class="line${follows ? " follows" : ""}">${avatar(name, item.uid)}
+        <div class="said-by"><b>${esc(name)}</b></div>
+        ${said ? `<div class="bubble${bare ? " bare" : ""}">${said}</div>` : ""}${nested}</div>`;
+    })
+    .join("");
+}
+
+async function openForward(no) {
+  const { forwards } = await bridge.apiGet("forward", { chat: state.chat, no });
+  openDialog({
+    title: forwards[0]?.title || "聊天记录",
+    wide: true,
+    body: `<div class="log forwarded" data-no="${no}">${forwards.map(({ items }) => forwardRows(items)).join("")}</div>`,
+  });
+  $("dialog-body").scrollTop = 0;
+  watchPreviews($("dialog-body"), $("dialog-body"));
+}
+
 const PICTURE = /(\[(?:表情包|图片)(?:：[^\]]*)?\])/g;
 
 // Pictures inside a message are shown when their size is known. Elsewhere,
 // and once the file is gone, the description is a small label.
 function messageHtml(text, images = [], query = "") {
+  const folded = text.match(/\[转发的聊天记录(?:：\n([\s\S]*)\n\s*)?\]/);
+  if (folded) {
+    const [before, after] = text.split(folded[0]);
+    const first = (folded[1] || "").trim().split("\n")[0].slice(0, 40);
+    return `${messageHtml(before, [], query)}<span class="pic">${icon("forward")}<span>合并转发${first ? `，${highlight(first, query)}…` : ""}</span></span>${messageHtml(after, [], query)}`;
+  }
   let index = 0;
   return text
     .split(PICTURE)
@@ -872,7 +926,7 @@ function chatRow(item, previous) {
   const day = dayName(item.ts);
   const gap = !previous || item.ts - previous.ts > 900 || dayName(previous.ts) !== day;
   const head = gap ? `<h3>${previous && dayName(previous.ts) === day ? "" : `${day} `}${clock(item.ts)}</h3>` : "";
-  const follows = !gap && previous.uid === item.uid && previous.self === item.self;
+  const follows = !gap && !previous.poke && previous.uid === item.uid && previous.self === item.self;
   const name = item.name.replace(/\(你\)$/, "");
   const who = item.self ? "" : `昵称：${item.nick}\nQQ：${item.uid}`;
   const quote = item.quote
@@ -887,13 +941,19 @@ function chatRow(item, previous) {
     notes.push(["undo", `${dayName(item.recalled) === day ? "" : `${dayName(item.recalled)} `}${clock(item.recalled)} ${by}`]);
   }
   if (item.hidden) notes.push(["hidden", "在不理的名单里，没给它看"]);
-  if (item.note) notes.push([item.self ? "search" : "check", item.note]);
+  // The models are told more about where a lookup came from than people need.
+  if (item.note) notes.push([item.self ? "search" : "check", item.note.replace(/^你当时真的查过，上面的话是照查到的内容说的：|^你当时查过：/, "")]);
   const marked = state.range?.mark === item.no;
-  const bare = !item.quote && item.images.some((image) => image.size) && !item.text.replace(PICTURE, "").trim();
+  if (item.poke) {
+    const { action, target, suffix, img, count } = item.poke;
+    return `${head}<p class="poke${marked ? " marked" : ""}" title="#${item.no}，${clock(item.ts)}"><span><b>${esc(name)}</b> ${/^https:/.test(img) ? `<img src="${esc(img)}" alt="" referrerpolicy="no-referrer" />` : icon("poke")} ${esc(action)}<b>${esc(target === name ? "自己" : target || "群友")}</b>${esc(suffix)}${count > 1 ? `<em>× ${count}</em>` : ""}</span></p>`;
+  }
+  const drawn = item.forwards?.length || item.images.some((image) => image.size);
+  const bare = !item.quote && drawn && !item.text.replace(PICTURE, "").trim();
   return `${head}<div class="line ${item.self ? "self" : ""} ${follows && !marked ? "follows" : ""} ${item.recalled ? "recalled" : ""} ${marked ? "marked" : ""}">
     ${avatar(name, item.self ? currentChat()?.bot : item.uid)}
     <div class="said-by"><b title="${esc(who)}">${esc(name)}</b><em>#${item.no}</em></div>
-    <div class="bubble${bare ? " bare" : ""}" title="#${item.no}，${clock(item.ts)}">${quote}${messageHtml(item.text, item.images, state.filter.q)}</div>${why}
+    <div class="bubble${bare ? " bare" : ""}" title="#${item.no}，${clock(item.ts)}">${quote}${item.text ? messageHtml(item.text, item.images, state.filter.q) : ""}${(item.forwards || []).map((forward) => forwardCard(forward, item.no, state.filter.q)).join("")}</div>${why}
     ${notes.map(([name, text]) => `<p class="note">${icon(name)}<span>${esc(text)}</span></p>`).join("")}
   </div>`;
 }
@@ -1144,9 +1204,10 @@ const pictureFacts = ({ original, size, bytes }) =>
     ? `原图，${size.join(" × ")}，${bytes < 1048576 ? `${Math.ceil(bytes / 1024)} KB` : `${(bytes / 1048576).toFixed(1)} MB`}`
     : "没有存原图，这是给模型看的那份，缩小过。动图会拼成 4 格。";
 
-async function openPicture(key) {
+async function openPicture(key, onClose = null) {
   const row = await bridge.apiGet("thumb", { key });
   openDialog({
+    onClose,
     title: row.sticker ? "表情包" : "图片",
     wide: true,
     body: `<div class="picture-edit">
@@ -1535,7 +1596,12 @@ const actions = {
     state.imagePage = 1;
     return show();
   },
-  picture: (button) => attempt(button, () => openPicture(button.dataset.key)),
+  picture: (button) => {
+    // A picture opened from inside a merged forward leads back to it.
+    const no = button.closest(".forwarded")?.dataset.no;
+    return attempt(button, () => openPicture(button.dataset.key, no ? () => attempt(null, () => openForward(no)) : null));
+  },
+  forward: (button) => attempt(button, () => openForward(button.dataset.no)),
   "picture-kind": (button) => {
     for (const other of button.parentElement.children) other.setAttribute("aria-pressed", other === button);
   },
@@ -1798,7 +1864,7 @@ document.addEventListener(
 document.addEventListener(
   "error",
   (event) => {
-    if (event.target.matches?.(".avatar img")) event.target.remove();
+    if (event.target.matches?.(".avatar img, .poke img")) event.target.remove();
   },
   true,
 );

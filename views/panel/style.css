@@ -1619,18 +1619,147 @@ dialog h2 {
   display: flex;
   grid-column: 2;
   gap: 5px;
-  align-items: center;
+  align-items: flex-start;
   justify-self: start;
+  max-width: 620px;
   color: var(--faint);
   font-size: 12.5px;
 }
 
+/* As high as one line of the text, so it sits beside the first one. */
 .note .ico {
   width: 13px;
+  height: 1.6em;
 }
 
 .self .note {
   justify-self: end;
+}
+
+/* A small grey line in the middle, like QQ shows it. */
+.poke {
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.poke + .poke {
+  margin-top: 5px;
+}
+
+.poke span {
+  display: inline-block;
+  max-width: 100%;
+  padding: 3px 11px;
+  background: var(--fill);
+  border-radius: 9px;
+}
+
+.poke b {
+  color: var(--primary);
+  font-weight: 400;
+}
+
+.poke em {
+  margin-left: 6px;
+  color: var(--faint);
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+.poke :is(img, .ico) {
+  width: 16px;
+  height: 16px;
+  vertical-align: -3px;
+  object-fit: contain;
+}
+
+.poke.marked span {
+  box-shadow: 0 0 0 2px var(--primary);
+}
+
+.forward {
+  display: block;
+  width: 290px;
+  max-width: 100%;
+  padding: 11px 14px 9px;
+  white-space: normal;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  transition: background-color 0.15s;
+}
+
+.forward:hover {
+  background: var(--fill);
+}
+
+.forward strong {
+  display: block;
+  margin-bottom: 4px;
+  overflow: hidden;
+  font-size: 14.5px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.forward :is(li, span) {
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.forward li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.forward > span {
+  display: block;
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--line);
+}
+
+.log.forwarded {
+  padding: 0;
+  overflow: visible;
+}
+
+.nested {
+  grid-column: 2;
+  padding: 6px 12px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.nested summary {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+
+.nested summary small {
+  color: var(--faint);
+  font-size: 12.5px;
+}
+
+.nested[open] summary .ico {
+  transform: rotate(90deg);
+}
+
+.nested:not([open]) {
+  padding-bottom: 6px;
+}
+
+.nested summary .ico {
+  width: 14px;
+  height: 14px;
 }
 
 /* Taken back: still readable, clearly no longer said. */

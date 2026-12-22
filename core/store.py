@@ -159,11 +159,18 @@ class Store:
     @staticmethod
     def _plain(message: Message) -> str:
         """Searchable text of a message: what was typed, said or shared."""
-        return " ".join(
-            str(part.get("text") or part.get("name") or "").strip()
-            for part in message.parts
-            if part.get("t") in ("text", "voice", "card", "forward", "file")
-        ).strip()
+
+        def words(parts: Iterable[dict[str, Any]]) -> Iterable[str]:
+            for part in parts:
+                kind = part.get("t")
+                if kind in ("text", "voice", "card", "forward", "file"):
+                    yield str(part.get("text") or part.get("name") or "").strip()
+                elif kind == "poke":
+                    yield f"{part['action']}{part['name']}{part['suffix']}"
+                for item in part.get("items") or []:
+                    yield from (item["name"], *words(item["parts"]))
+
+        return " ".join(filter(None, words(message.parts)))
 
     def add(self, message: Message) -> bool:
         """Store a message and give it the chat's next number.
@@ -348,6 +355,16 @@ class Store:
             )
         ]
 
+    def closed_forwards(self, chat: str, since: float, limit: int) -> list[Message]:
+        """Merged forwards whose messages are not stored yet, newest first."""
+        rows = self._rows(
+            "SELECT * FROM messages WHERE chat=? AND ts>=? AND mid<>''"
+            ' AND parts LIKE \'%"t": "forward"%\' AND parts NOT LIKE \'%"items": %\''
+            " ORDER BY id DESC LIMIT ?",
+            (chat, since, limit),
+        )
+        return [self._message(row) for row in rows]
+
     def newest_id(self, chat: str) -> int:
         """ID of the message stored last, or 0."""
         return (
@@ -373,7 +390,9 @@ class Store:
         """
         rows = self._rows(
             "SELECT plain FROM messages WHERE chat=? AND ABS(ts-?)<=2"
-            " AND (uid=? OR is_self=?) AND (mid=? OR plain=?)",
+            " AND (uid=? OR is_self=?) AND (mid=? OR plain=?"
+            # One of them may not have been opened yet.
+            ' OR (? AND parts LIKE \'%"t": "forward"%\'))',
             (
                 message.chat,
                 message.ts,
@@ -381,6 +400,7 @@ class Store:
                 int(message.is_self) or -1,
                 message.mid,
                 self._plain(message),
+                message.has("forward"),
             ),
         )
         return bool(rows)

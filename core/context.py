@@ -153,11 +153,17 @@ def target_images(
             sources.append((view.quoted[target.reply_to], True))
     found: list[tuple[int, str]] = []
     for message, stickers in sources:
-        for part in message.images():
-            key = str(part.get("key") or "")
-            if key and (stickers or not part.get("sticker")):
-                if (message.no, key) not in found:
-                    found.append((message.no, key))
+        worth = [
+            str(part["key"])
+            for part in message.images()
+            if part.get("key") and (stickers or not part.get("sticker"))
+        ]
+        if message.has("forward") and len(worth) > limit:
+            # A few out of many would not say which ones they are.
+            continue
+        for key in worth:
+            if (message.no, key) not in found:
+                found.append((message.no, key))
     return found[-limit:] if limit > 0 else []
 
 

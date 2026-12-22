@@ -53,7 +53,7 @@ from .core.lookup import look_up
 from .core.loop import ChatLoop, Held, Run, Timing
 from .core.models import Decision, Message
 from .core.models import Reply as ParsedReply
-from .core.people import clean_name, find_members, name_index
+from .core.people import clean_name, find_members, identify, name_index
 from .core.records import lookups, note_text, tool_lookups
 from .core.render import day_key, use_zone
 from .core.reply import (
@@ -64,7 +64,12 @@ from .core.reply import (
     parse_reply,
     split_quotes,
 )
-from .core.segments import forward_bodies, parse_segments, voice_transcript
+from .core.segments import (
+    forward_bodies,
+    forward_items,
+    parse_segments,
+    voice_transcript,
+)
 from .core.settings import Settings
 from .core.store import Store
 from .core.vision import Captioner, vision_prompt
@@ -84,6 +89,17 @@ VISION_TIMEOUT = 60
 MEMORY_TIMEOUT = 180
 # How long a decision or a reply waits for picture descriptions.
 IMAGE_WAIT = 8
+# The same when a merged forward full of pictures is being answered.
+FORWARD_WAIT = 25
+# Most pictures of one message that are described; more are only kept.
+MAX_LOOKS = 20
+# Forwards inside forwards are opened this deep.
+FORWARD_DEPTH = 3
+# After a start, forwards of the last days that could not be opened are retried.
+REOPEN_SECONDS = 3 * 86400
+REOPEN_COUNT = 20
+# Pokes at the same person within this time are counted, not listed.
+POKE_SECONDS = 60
 DOWNLOAD_TIMEOUT = 20
 # The reply quotes its target once this many messages came in between.
 QUOTE_AFTER = 3
@@ -124,7 +140,7 @@ BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
     PLUGIN_NAME,
     "happycola233",
     "让机器人像群友一样聊天：看懂上下文和图片，自己判断什么时候开口，记得自己说过什么",
-    "1.1.1",
+    "1.2.0",
 )
 class ReadTheRoom(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -284,7 +300,7 @@ class ReadTheRoom(Star):
             return
         self.recorder.attach(event.bot, event.get_platform_id())
         if raw["post_type"] != "message":
-            self._note_notice(chat, raw)
+            await self._note_notice(chat, raw, event.bot)
             return
         uid, self_id = str(event.get_sender_id()), str(event.get_self_id())
         if uid == self_id:
@@ -328,7 +344,7 @@ class ReadTheRoom(Star):
         self.store.note_role(chat, uid, (raw.get("sender") or {}).get("role") or "")
         if not self.store.add(message):
             return
-        self._fetch_images(message)
+        self._fetch_images(message, event.bot)
         early = self.early_recalls.pop((chat, message.mid), None)
         if early is not None:
             # Taken back while a voice or forward was still being read.
@@ -453,25 +469,44 @@ class ReadTheRoom(Star):
         if name and self.store.get_meta(f"name:{chat}") != name:
             self.store.set_meta(f"name:{chat}", name)
 
-    def _note_notice(self, chat: str, raw: dict[str, Any]) -> None:
+    async def _note_notice(self, chat: str, raw: dict[str, Any], bot: Any) -> None:
         kind = raw.get("notice_type")
         if kind in ("group_recall", "friend_recall"):
             self._note_recall(chat, raw)
         elif raw.get("sub_type") == "poke":
-            uid, self_id = str(raw.get("user_id")), str(raw.get("self_id"))
-            if str(raw.get("target_id")) != self_id or uid == self_id:
-                return
-            known = self.store.members(chat, [uid])
-            self.store.add(
-                Message(
-                    chat=chat,
-                    uid=uid,
-                    name=known[0]["name"] if known else uid,
-                    ts=float(raw.get("time") or time.time()),
-                    parts=[{"t": "other", "text": "（戳了戳你）"}],
-                    hidden=uid in self.settings.ignore,
-                )
-            )
+            await self._note_poke(chat, raw, bot)
+
+    async def _note_poke(self, chat: str, raw: dict[str, Any], bot: Any) -> None:
+        """Remember who poked whom, also when the bot did it."""
+        me = str(raw.get("self_id") or "")
+        names = {member["uid"]: member["name"] for member in self.store.members(chat)}
+        uid, poke = qq.poke_part(raw, names)
+        for one in {uid, poke["uid"]} - {me, *names}:
+            # Someone who never wrote anything here.
+            names[one] = await qq.nickname(bot, raw.get("group_id"), one)
+        uid, poke = qq.poke_part(raw, names)
+        by_bot = uid == me
+        message = Message(
+            chat=chat,
+            uid="" if by_bot else uid,
+            name=self.settings_of(chat).bot if by_bot else names[uid],
+            ts=float(raw.get("time") or time.time()),
+            parts=[poke],
+            is_self=by_bot,
+            hidden=uid in self.settings.ignore,
+        )
+        last = next(iter(self.store.window(chat, limit=1, everything=True)), None)
+        if (
+            last is not None
+            and (last.uid, last.is_self) == (message.uid, message.is_self)
+            and message.ts - last.ts < POKE_SECONDS
+            and last.has("poke")
+            and {**last.parts[0], "count": 1} == poke
+        ):
+            last.parts[0]["count"] += 1
+            self.store.save_parts(last)
+            return
+        self.store.add(message)
 
     def _note_recall(self, chat: str, raw: dict[str, Any]) -> None:
         """Mark a withdrawn message, and stop whatever was about to answer it."""
@@ -541,6 +576,9 @@ class ReadTheRoom(Star):
 
     async def _catch_up(self, chat: str, event: AstrMessageEvent) -> None:
         self.store.set_meta(f"me:{chat}", str(event.get_self_id()))
+        since = time.time() - REOPEN_SECONDS
+        for message in self.store.closed_forwards(chat, since, REOPEN_COUNT):
+            self._fetch_images(message, event.bot)
         await self._fetch_own_name(chat, event)
         await self._fetch_history(chat, event)
 
@@ -607,51 +645,132 @@ class ReadTheRoom(Star):
             self.store.note_role(chat, uid, sender.get("role") or "")
             if parts and not self.store.resembles(message) and self.store.add(message):
                 added += 1
-                self._fetch_images(message)
+                self._fetch_images(message, event.bot)
         logger.info(f"Fetched {added} earlier messages of {chat}")
 
     # ---- pictures ----
 
-    def _fetch_images(self, message: Message) -> None:
-        if not any(part.get("url") for part in message.images()):
+    def _fetch_images(self, message: Message, bot: Any = None) -> None:
+        """Get what a message only refers to: pictures and merged forwards.
+
+        Args:
+            message: The stored message.
+            bot: The QQ connection, needed to open merged forwards.
+        """
+        forwarded = bot is not None and message.has("forward")
+        if not forwarded and not any(part.get("url") for part in message.images()):
             return
-        task = asyncio.create_task(self._download(message))
+        task = asyncio.create_task(self._download(message, bot))
         self.fetching[message.id] = task
         task.add_done_callback(lambda _: self.fetching.pop(message.id, None))
 
-    async def _download(self, message: Message) -> None:
-        for part in message.images():
+    async def _download(self, message: Message, bot: Any) -> None:
+        if bot is not None and await self._open_forwards(message, bot):
+            # The words can be read while the pictures are still on their way.
+            self.store.save_parts(message)
+        at_once = asyncio.Semaphore(4)
+
+        async def keep(part: dict[str, Any], look: bool) -> None:
             url = part.pop("url", "")
             part.pop("file", None)
             if not url:
-                continue
+                return
             path = ""
             try:
-                path = await asyncio.wait_for(
-                    download_image_by_url(url), DOWNLOAD_TIMEOUT
-                )
+                async with at_once:
+                    path = await asyncio.wait_for(
+                        download_image_by_url(url), DOWNLOAD_TIMEOUT
+                    )
                 data = await asyncio.to_thread(Path(path).read_bytes)
                 part["key"] = await self.captioner.add(
                     data,
                     sticker=bool(part.get("sticker")),
                     ts=message.ts,
-                    look=not message.hidden,
+                    look=look,
                 )
             except Exception as error:
                 logger.warning(f"Could not read a picture of #{message.no}: {error}")
             finally:
                 if path:
                     Path(path).unlink(missing_ok=True)
+
+        await asyncio.gather(
+            *(
+                keep(part, not message.hidden and index < MAX_LOOKS)
+                for index, part in enumerate(message.images())
+            )
+        )
         self.store.save_parts(message)
 
-    async def _images_ready(self, messages: list[Message]) -> None:
+    async def _open_forwards(self, message: Message, bot: Any) -> bool:
+        """Fetch the messages inside merged forwards, and forwards in those.
+
+        Args:
+            message: The message; its parts are filled in.
+            bot: The QQ connection.
+
+        Returns:
+            Whether anything was added.
+        """
+        opened = False
+
+        async def fill(parts: list[dict[str, Any]], depth: int) -> None:
+            nonlocal opened
+            for part in parts:
+                if part.get("t") != "forward":
+                    continue
+                if "items" not in part:
+                    # One stored without its ID can be asked for by its message.
+                    asked = (
+                        {"id": part["id"]}
+                        if part.get("id")
+                        else {"message_id": message.mid}
+                    )
+                    if depth > 1 and "id" not in asked:
+                        continue
+                    try:
+                        data = await asyncio.wait_for(
+                            bot.call_action("get_forward_msg", **asked),
+                            DOWNLOAD_TIMEOUT,
+                        )
+                    except Exception as error:
+                        logger.warning(f"Could not open #{message.no}: {error}")
+                        continue
+                    data = data if isinstance(data, dict) else {}
+                    nodes = data.get("messages") or data.get("message")
+                    items = forward_items(nodes)
+                    if not items:
+                        continue
+                    part["private"] = nodes[0].get("message_type") == "private"
+                    for done in ("id", "text"):
+                        part.pop(done, None)
+                    part["items"] = items
+                    opened = True
+                if depth < FORWARD_DEPTH:
+                    for item in part["items"]:
+                        await fill(item["parts"], depth + 1)
+
+        await fill(message.parts, 1)
+        for part in message.parts:
+            identify(part.get("items") or [], self.store.members(message.chat))
+        qq.mark_forwarded(message.parts, self.store.get_meta(f"me:{message.chat}"))
+        return opened
+
+    async def _images_ready(
+        self, messages: list[Message], timeout: float = IMAGE_WAIT
+    ) -> None:
         """Wait a moment for the descriptions of some messages' pictures."""
-        deadline = time.monotonic() + IMAGE_WAIT
+        deadline = time.monotonic() + timeout
         downloads = [self.fetching[m.id] for m in messages if m.id in self.fetching]
         if downloads:
-            await asyncio.wait(downloads, timeout=IMAGE_WAIT)
+            await asyncio.wait(downloads, timeout=timeout)
         fresh = [self.store.by_no(m.chat, m.no) or m for m in messages]
-        keys = [p["key"] for m in fresh for p in m.images() if p.get("key")]
+        keys = [
+            part["key"]
+            for message in fresh
+            for part in message.images()[:MAX_LOOKS]
+            if part.get("key")
+        ]
         await self.captioner.wait(keys, max(0.1, deadline - time.monotonic()))
 
     async def _describe(self, key: str, path: Path, sticker: bool) -> str:
@@ -897,7 +1016,11 @@ class ReadTheRoom(Star):
             and (found := self.store.by_mid(run.chat, target.reply_to)) is not None
         ]
         recent = self.store.window(run.chat, limit=5)
-        await self._images_ready([*run.targets, *quoted, *recent])
+        about = [*run.targets, *quoted]
+        forwarded = any(message.has("forward") for message in about)
+        await self._images_ready(
+            [*about, *recent], FORWARD_WAIT if forwarded else IMAGE_WAIT
+        )
         view = self._view(run.chat)
         targets = [message for message in view.messages if message.no in ids]
         targets = targets or run.targets
@@ -1329,6 +1452,7 @@ class ReadTheRoom(Star):
         parts, reply_to = qq.sent_parts(action, params)
         if not parts:
             return
+        qq.mark_forwarded(parts, self.store.get_meta(f"me:{chat}"))
         run = CURRENT_RUN.get()
         run = run if run is not None and run.chat == chat else None
         note = ""

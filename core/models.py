@@ -6,6 +6,7 @@ replayed against real chat logs without a running bot.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -15,9 +16,22 @@ from typing import Any
 #   {"t": "face", "name": "汪汪"}
 #   {"t": "image", "key": "<sha1>", "sticker": bool, "hint": "[贴贴]"}
 #   {"t": "voice", "text": "..."}   {"t": "video"}   {"t": "file", "name": ""}
-#   {"t": "card", "text": "..."}    {"t": "forward", "text": "..."}
+#   {"t": "card", "text": "..."}
+#   {"t": "forward", "items": [{"uid": "", "name": "", "ts": 0, "parts": [...]}]}
+#       or {"t": "forward", "text": "..."} when it could not be opened
+#   {"t": "poke", "uid": "123", "name": "", "action": "戳了戳", "suffix": "",
+#    "img": "https://...", "count": 1}
 #   {"t": "other", "text": "[骰子]"}
 Part = dict[str, Any]
+
+
+def pictures_in(parts: Iterable[Part]) -> Iterator[Part]:
+    """All image parts in reading order, also those inside merged forwards."""
+    for part in parts:
+        if part.get("t") == "image":
+            yield part
+        for item in part.get("items") or []:
+            yield from pictures_in(item["parts"])
 
 
 @dataclass(slots=True)
@@ -44,8 +58,12 @@ class Message:
     id: int = 0
 
     def images(self) -> list[Part]:
-        """The image parts of the message, in order."""
-        return [part for part in self.parts if part.get("t") == "image"]
+        """The image parts of the message, also those inside merged forwards."""
+        return list(pictures_in(self.parts))
+
+    def has(self, kind: str) -> bool:
+        """Whether the message has a part of this kind."""
+        return any(part.get("t") == kind for part in self.parts)
 
     def text(self) -> str:
         """The typed text only, without markers for other content."""

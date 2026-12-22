@@ -69,6 +69,45 @@ def card_text(payload: Any) -> str:
     return f"{text} {url}".strip()
 
 
+def forward_items(nodes: Any) -> list[dict[str, Any]]:
+    """The messages inside a merged forward.
+
+    Args:
+        nodes: What QQ returned for it, or the ``node`` segments that are
+            being sent.
+
+    Returns:
+        Sender, time and parts of every message with content.
+    """
+    items = []
+    for node in nodes if isinstance(nodes, list) else []:
+        data = node.get("data") if isinstance(node, dict) and "data" in node else node
+        if not isinstance(data, dict):
+            continue
+        sender = data.get("sender")
+        sender = sender if isinstance(sender, dict) else {}
+        parts, _ = parse_segments(data.get("message") or data.get("content"))
+        if not parts:
+            continue
+        uid = data.get("user_id") or data.get("uin") or sender.get("user_id") or ""
+        name = (
+            sender.get("card")
+            or sender.get("nickname")
+            or data.get("nickname")
+            or data.get("name")
+            or ""
+        )
+        items.append(
+            {
+                "uid": str(uid),
+                "name": str(name)[:60],
+                "ts": float(data.get("time") or 0),
+                "parts": parts,
+            }
+        )
+    return items
+
+
 def parse_segments(
     segments: Any,
     *,
@@ -140,10 +179,18 @@ def parse_segments(
             if kind == "share":
                 text = f"{data.get('title') or ''} {data.get('url') or ''}".strip()
             parts.append({"t": "card", "text": text})
-        elif kind in ("forward", "node"):
-            if kind == "node" and parts and parts[-1].get("t") == "forward":
-                continue
-            parts.append({"t": "forward", "text": forwards.pop(0) if forwards else ""})
+        elif kind == "node":
+            if not parts or parts[-1].get("t") != "forward":
+                parts.append({"t": "forward", "items": []})
+            parts[-1]["items"] += forward_items([segment])
+        elif kind == "forward":
+            part = {"t": "forward", "text": forwards.pop(0) if forwards else ""}
+            # Some QQ clients send the content along, others only an ID.
+            if items := forward_items(data.get("content")):
+                part = {"t": "forward", "items": items}
+            elif data.get("id"):
+                part["id"] = str(data["id"])
+            parts.append(part)
         elif kind == "markdown":
             text = str(data.get("content") or data.get("markdown") or "")
             if text:

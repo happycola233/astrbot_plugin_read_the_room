@@ -27,6 +27,8 @@ ABSENT = "最近没说话"
 MAX_NAME = 24
 MAX_ALIASES = 10
 ALIAS_LENGTH = range(2, 13)
+# What QQ programs put in place of a number they do not know.
+HIDDEN_UIDS = frozenset(("", "0", "1094950020"))
 # A name that is not part of the nickname may be a misunderstanding, so it
 # must have been heard this often before it is used.
 SURE_AFTER = 2
@@ -83,9 +85,11 @@ def label_members(
     wanted: dict[str, str] = {}
     for message in messages:
         for part in message.parts:
-            uid = str(part.get("uid") or "")
-            if part.get("t") == "at" and uid in members and not part.get("self"):
-                wanted.setdefault(uid, "")
+            # Someone who is mentioned, poked, or speaks inside a merged forward.
+            for one in (part, *(part.get("items") or [])):
+                uid = str(one.get("uid") or "")
+                if uid in members and not one.get("self"):
+                    wanted.setdefault(uid, "")
         if not message.is_self:
             wanted[message.uid] = message.name
     labels: dict[str, str] = {}
@@ -191,6 +195,26 @@ def find_members(members: list[Member], name: str) -> list[Member]:
     if exact or not name:
         return exact
     return [m for m in members if any(name.lower() in n.lower() for n in all_names(m))]
+
+
+def identify(items: list[dict[str, Any]], members: list[Member]) -> None:
+    """Find out who wrote what in a merged forward when QQ does not say.
+
+    Only a nickname that exactly one member has or had is trusted: strangers
+    from other groups like the same names.
+
+    Args:
+        items: The messages inside the forward; missing numbers are filled in.
+        members: The members of the chat it was sent to.
+    """
+    for item in items:
+        if item["uid"] in HIDDEN_UIDS:
+            same = [
+                m["uid"] for m in members if item["name"] in (m["name"], *m["names"])
+            ]
+            item["uid"] = same[0] if len(same) == 1 else ""
+        for part in item["parts"]:
+            identify(part.get("items") or [], members)
 
 
 def mentioned(members: Iterable[Member], text: str) -> set[str]:

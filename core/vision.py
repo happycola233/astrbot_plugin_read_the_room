@@ -87,7 +87,7 @@ class Captioner:
         folder: Path,
         describe: Describe,
         on_error: Callable[[str], None] = lambda text: None,
-        parallel: int = 3,
+        parallel: int = 6,
     ):
         self.store = store
         self.files = PictureFiles(folder)

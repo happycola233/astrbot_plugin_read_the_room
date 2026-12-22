@@ -11,9 +11,10 @@ from typing import Any
 from astrbot.api import logger
 
 from .core.models import Part
-from .core.segments import parse_segments
+from .core.segments import forward_items, parse_segments
 
 ORIGINAL = "_read_the_room_original"
+NAME_TIMEOUT = 5
 SEND_ACTIONS = {
     "send_group_msg",
     "send_private_msg",
@@ -50,6 +51,57 @@ def mark_self(parts: list[Part], self_id: str) -> bool:
     return found
 
 
+def mark_forwarded(parts: list[Part], self_id: str) -> None:
+    """Flag the bot's own messages, and mentions of it, inside merged forwards."""
+    for part in parts:
+        for item in part.get("items") or []:
+            item["self"] = item["uid"] == self_id
+            mark_self(item["parts"], self_id)
+            mark_forwarded(item["parts"], self_id)
+
+
+async def nickname(bot: Any, group_id: Any, uid: str) -> str:
+    """What QQ calls a member of a group, or an empty string."""
+    try:
+        info = await asyncio.wait_for(
+            bot.call_action(
+                "get_group_member_info", group_id=int(group_id), user_id=int(uid)
+            ),
+            NAME_TIMEOUT,
+        )
+    except Exception as error:
+        logger.warning(f"Could not ask for the name of someone: {error}")
+        return ""
+    info = info if isinstance(info, dict) else {}
+    return str(info.get("card") or info.get("nickname") or "")
+
+
+def poke_part(raw: dict[str, Any], names: dict[str, str]) -> tuple[str, Part]:
+    """Read a poke notice.
+
+    Args:
+        raw: The notice.
+        names: Known nicknames by QQ number.
+
+    Returns:
+        Who poked, and the poke.
+    """
+    # In private chats "user_id" is always the other person.
+    uid = str(raw.get("sender_id") or raw.get("user_id") or "")
+    target = str(raw.get("target_id") or "")
+    return uid, {
+        "t": "poke",
+        "uid": target,
+        "name": names.get(target, ""),
+        "self": target == str(raw.get("self_id") or ""),
+        "action": str(raw.get("action") or "戳了戳")[:20],
+        "suffix": str(raw.get("suffix") or "")[:40],
+        # The little picture QQ shows for the action.
+        "img": str(raw.get("action_img_url") or "")[:300],
+        "count": 1,
+    }
+
+
 def sent_parts(action: str, params: dict[str, Any]) -> tuple[list[Part], str]:
     """What a send request shows in the chat.
 
@@ -57,14 +109,8 @@ def sent_parts(action: str, params: dict[str, Any]) -> tuple[list[Part], str]:
         The parts and the quoted message ID.
     """
     if "forward" in action:
-        lines = []
-        for node in params.get("messages") or []:
-            data = node.get("data") or {} if isinstance(node, dict) else {}
-            parts, _ = parse_segments(data.get("content") or data.get("message"))
-            text = "".join(str(part.get("text") or "") for part in parts).strip()
-            if text:
-                lines.append(text)
-        return [{"t": "forward", "text": "\n".join(lines)}], ""
+        items = forward_items(params.get("messages"))
+        return [{"t": "forward", "items": items}] if items else [], ""
     message = params.get("message")
     if isinstance(message, dict):
         message = [message]

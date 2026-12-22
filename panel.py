@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import time
 from datetime import datetime, timedelta
 from functools import wraps
@@ -18,7 +19,14 @@ from astrbot.api.web import error_response, json_response, request, stream_respo
 from .core import memory, prompts
 from .core.context import View, diary_text, gate_prompt, make_view, reply_prompt
 from .core.models import Decision, Message
-from .core.people import ALIAS_LENGTH, MAX_ALIASES, all_names, clean_name, other_names
+from .core.people import (
+    ALIAS_LENGTH,
+    MAX_ALIASES,
+    all_names,
+    clean_name,
+    identify,
+    other_names,
+)
 from .core.render import HISTORY_CHARS, day_key, zone
 from .core.reply import writing_format
 from .core.settings import MAX_TEXT, SCHEMA, Settings, clean_config, clean_value
@@ -38,6 +46,9 @@ MIME = {
     ".gif": "image/gif",
     ".webp": "image/webp",
 }
+# Lines of a merged forward shown in the message list.
+FORWARD_LINES = 4
+OLD_FORWARD_LINE = re.compile(r"^\s*(\S.{0,39}?): (.*)$")
 # How often the page's open connection looks for news, and the longest silence.
 LIVE_SECONDS = 0.3
 HEARTBEAT_SECONDS = 15
@@ -45,6 +56,8 @@ HEARTBEAT_SECONDS = 15
 MAX_RANGE = 300
 MAX_VERSIONS = 10
 MAX_DIARY = 3000
+# Most characters of one message when a merged forward is opened.
+FORWARD_TEXT = 3000
 COMPANIONS = (
     ("astrbot_plugin_qq_message_plus", "QQ 消息增强", "把分段和小黄脸变成真的 QQ 消息"),
     ("astrbot_plugin_stealer", "表情包小偷", "提供表情包"),
@@ -121,6 +134,7 @@ class Panel:
             ("learning", self.learning, "GET", "上次整理记忆的完整请求"),
             ("images", self.images, "GET", "图片描述"),
             ("pictures", self.pictures, "GET", "图片小图"),
+            ("forward", self.forward, "GET", "一条合并转发的全部内容"),
             ("image", self.save_image, "POST", "改图片描述"),
             ("thumb", self.thumb, "GET", "图片大图"),
             ("settings", self.settings, "GET", "设置、提示词和人格"),
@@ -409,6 +423,8 @@ class Panel:
             chat, view.messages[0].ts, view.messages[-1].ts
         )
 
+        words = self._text("q").lower().split()
+
         def line(message: Message, limit: int = HISTORY_CHARS) -> dict[str, Any]:
             return {
                 "no": message.no,
@@ -417,9 +433,21 @@ class Panel:
                 "recalled": message.recalled,
             }
 
+        def drawn(message: Message) -> dict[str, Any]:
+            """What the page draws itself instead of showing it as text."""
+            forwards = [p for p in message.parts if p.get("t") == "forward"]
+            if not forwards:
+                return {"poke": self._poke(view, message)}
+            rest = [p for p in message.parts if p.get("t") != "forward"]
+            return {
+                "text": "".join(map(view.log.part, rest)).strip(),
+                "forwards": [self._forward(view, part, words) for part in forwards],
+            }
+
         return [
             {
                 **line(message),
+                **drawn(message),
                 "id": message.id,
                 "ts": message.ts,
                 "uid": message.uid,
@@ -432,10 +460,121 @@ class Panel:
                 "quote": line(view.quoted[message.reply_to], 60)
                 if message.reply_to in view.quoted
                 else None,
-                "images": [self._shape(part) for part in message.images()],
+                "images": [
+                    self._shape(part)
+                    for part in message.parts
+                    if part.get("t") == "image"
+                ],
             }
             for message in view.messages
         ]
+
+    @staticmethod
+    def _poke(view: View, message: Message) -> dict[str, Any] | None:
+        part = message.parts[0] if message.parts else {}
+        if part.get("text") == "（戳了戳你）":
+            # From before pokes were stored with who and how.
+            part = {"t": "poke", "action": "戳了戳", "self": True}
+        if part.get("t") != "poke":
+            return None
+        uid = str(part.get("uid") or "")
+        target = view.log.labels.get(uid) or clean_name(str(part.get("name") or ""))
+        return {
+            "action": part["action"],
+            "target": view.log.bot_name if part.get("self") else target,
+            "suffix": part.get("suffix") or "",
+            "img": part.get("img") or "",
+            "count": part.get("count") or 1,
+        }
+
+    def _forward(
+        self, view: View, part: dict[str, Any], words: list[str], full: bool = False
+    ) -> dict[str, Any]:
+        """A merged forward the way the page draws it.
+
+        Args:
+            view: The view its message is in, for names and descriptions.
+            part: The forward.
+            words: What was searched for; matching messages come first.
+            full: All messages instead of the first few.
+        """
+        items = part.get("items")
+        if items is None:
+            items = self._old_items(str(part.get("text") or ""))
+            identify(items, view.members)
+            calls = {m["uid"]: m["call"] or m["name"] for m in view.members}
+            for item in items:
+                item["name"] = calls.get(item["uid"]) or item["name"]
+        rows = []
+        for item in items:
+            inner = item["parts"]
+            plain = [p for p in inner if p.get("t") != "forward"]
+            rows.append(
+                {
+                    "name": view.log.name(item),
+                    "uid": item["uid"],
+                    "self": bool(item.get("self")),
+                    "ts": item["ts"],
+                    "text": "".join(
+                        view.log.part(p, limit=FORWARD_TEXT if full else 120)
+                        for p in plain
+                    ).strip(),
+                    "images": [self._shape(p) for p in plain if p.get("t") == "image"],
+                    "forwards": [
+                        self._forward(view, p, [], full)
+                        for p in inner
+                        if p.get("t") == "forward"
+                    ],
+                }
+            )
+        if not full:
+            hits = [
+                row
+                for row in rows
+                if any(word in row["text"].lower() for word in words)
+            ]
+            rows = (hits or rows)[:FORWARD_LINES]
+        people = list(dict.fromkeys(view.log.name(item) for item in items))
+        between = "和".join(name.removesuffix("(你)") for name in people[:2])
+        return {
+            "title": f"{between if part.get('private') else '群聊'}的聊天记录",
+            "count": len(items),
+            "items": rows,
+        }
+
+    @staticmethod
+    def _old_items(text: str) -> list[dict[str, Any]]:
+        """Messages of a forward that is only stored as lines of text."""
+        items: list[dict[str, Any]] = []
+        for line in text.splitlines():
+            match = OLD_FORWARD_LINE.match(line)
+            if match or not items:
+                name, said = match.groups() if match else ("", line)
+                part = {"t": "text", "text": said}
+                items.append({"uid": "", "name": name, "ts": 0, "parts": [part]})
+            else:
+                items[-1]["parts"][0]["text"] += f"\n{line}"
+        return items
+
+    @guarded
+    async def forward(self) -> Any:
+        """Everything inside the merged forwards of one message."""
+        chat = self._text("chat")
+        message = self.store.by_no(chat, self._number("no"))
+        if message is None:
+            return error_response("没有这条消息", status_code=404)
+        view = make_view(self.store, chat, self.plugin.settings_of(chat).bot, [message])
+        return json_response(
+            {
+                "forwards": await asyncio.to_thread(
+                    lambda: [
+                        self._forward(view, part, [], full=True)
+                        for part in message.parts
+                        if part.get("t") == "forward"
+                    ]
+                )
+            }
+        )
 
     @guarded
     async def forget(self) -> Any:

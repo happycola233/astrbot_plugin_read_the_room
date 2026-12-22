@@ -93,12 +93,13 @@ def test_reloading_leaves_the_connection_as_it_was():
     asyncio.run(go())
 
 
-def test_forwards_are_remembered_by_their_text():
+def test_forwards_are_remembered_message_by_message():
     nodes = [
         {"type": "node", "data": {"content": [{"type": "text", "data": {"text": t}}]}}
         for t in "甲乙"
     ]
-    assert sent_parts("send_group_forward_msg", {"messages": nodes}) == (
-        [{"t": "forward", "text": "甲\n乙"}],
-        "",
-    )
+    (part,), _ = sent_parts("send_group_forward_msg", {"messages": nodes})
+    assert [item["parts"] for item in part["items"]] == [
+        [{"t": "text", "text": "甲"}],
+        [{"t": "text", "text": "乙"}],
+    ]

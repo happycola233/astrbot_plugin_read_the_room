@@ -6,14 +6,18 @@ import pytest
 from astrbot_plugin_read_the_room.core import memory
 from astrbot_plugin_read_the_room.core.context import load_view
 from astrbot_plugin_read_the_room.core.gate import is_trivial, parse_gate
+from astrbot_plugin_read_the_room.core.models import Message
+from astrbot_plugin_read_the_room.core.people import identify
 from astrbot_plugin_read_the_room.core.records import (
     lookups,
     note_text,
     tool_lookups,
 )
-from astrbot_plugin_read_the_room.core.segments import parse_segments
+from astrbot_plugin_read_the_room.core.render import Log
+from astrbot_plugin_read_the_room.core.segments import forward_items, parse_segments
 from astrbot_plugin_read_the_room.core.settings import SCHEMA, Settings
 from astrbot_plugin_read_the_room.core.vision import clean_caption, parse_vision
+from astrbot_plugin_read_the_room.qq import poke_part
 
 from .helpers import CHAT, LI, WANG, chat_with, message
 
@@ -242,3 +246,74 @@ def test_pages_opened_with_a_function_tool_are_noted():
     )
     assert found == ["看了 https://example.com/a", "没打开 https://example.com/b"]
     assert "看了" not in note_text(["web_fetch https://example.com/b", found[1]])
+
+
+def test_a_forward_is_kept_message_by_message():
+    """Pictures and nested forwards inside must not get lost or change order."""
+    image = {"type": "image", "data": {"url": "http://x/1.png", "sub_type": 0}}
+    nested = {"type": "forward", "data": {"id": "res-2"}}
+    nodes = [
+        {
+            "user_id": 10001,
+            "sender": {"nickname": "青柠", "card": "柠檬"},
+            "time": 5,
+            "message": [{"type": "text", "data": {"text": "看"}}, image],
+        },
+        {"user_id": 10002, "sender": {"nickname": "星屿"}, "message": [nested]},
+        {"user_id": 10003, "sender": {"nickname": "空"}, "message": []},
+    ]
+    first, second = forward_items(nodes)
+    assert (first["uid"], first["name"], first["ts"]) == ("10001", "柠檬", 5)
+    assert [part["t"] for part in first["parts"]] == ["text", "image"]
+    assert second["parts"] == [{"t": "forward", "text": "", "id": "res-2"}]
+    second["parts"][0]["items"] = forward_items(
+        [{"type": "node", "data": {"user_id": 1, "content": [image]}}]
+    )
+    message = Message(
+        "c", "1", "a", 0, parts=[{"t": "forward", "items": [first, second]}]
+    )
+    assert len(message.images()) == 2
+
+
+def test_forwarded_people_are_only_recognised_when_it_is_certain():
+    store = chat_with(
+        message(WANG, "在", name="青柠～"), message(LI, "在", name="星屿")
+    )
+    said = [{"t": "text", "text": "看"}]
+    people = [("", "青柠～"), ("9", "星屿"), ("0", "路人"), (LI, "改了名")]
+    items = [{"uid": u, "name": n, "ts": 0, "parts": said} for u, n in people]
+    identify(items, store.members(CHAT))
+    # The second one is a stranger who has the same nickname.
+    assert [item["uid"] for item in items] == [WANG, "9", "", LI]
+
+
+def test_the_model_reads_a_forward_line_by_line():
+    log = Log("云朵", {"k": "一只猫"}, {"10001": "阿柠"})
+    said = [{"t": "text", "text": "看"}, {"t": "image", "key": "k", "sticker": False}]
+    items = [
+        {"uid": "10001", "name": "青柠", "ts": 0, "parts": said},
+        {"uid": "9", "name": "云朵", "ts": 0, "self": True, "parts": said[:1]},
+    ]
+    part = {"t": "forward", "items": items}
+    assert log.part(part) == (
+        "[转发的聊天记录：\n阿柠：看[图片：一只猫]\n云朵(你)：看\n]"
+    )
+    # A long one ends with how much is missing, not in the middle of a line.
+    long = log.part({"t": "forward", "items": items * 400})
+    assert len(long) < 2600 and "（后面还有 " in long
+    # In a quote it only says what it is.
+    assert log.part(part, limit=40) == "[转发的聊天记录]"
+
+
+def test_pokes_say_who_is_meant():
+    log = Log("云朵", {}, {"10002": "星屿"})
+    raw = {"user_id": 10001, "target_id": 10002, "self_id": 1, "suffix": "的脸"}
+    uid, poke = poke_part(raw, {"10002": "旧名"})
+    assert (uid, log.part(poke)) == ("10001", "（戳了戳星屿的脸）")
+    # In private chats "user_id" is the other person, whoever did it.
+    uid, poke = poke_part(
+        {"user_id": 10001, "sender_id": 1, "target_id": 10001, "self_id": 1}, {}
+    )
+    assert uid == "1" and not poke["self"]
+    _, poke = poke_part({"user_id": 10001, "target_id": 1, "self_id": 1}, {})
+    assert log.part({**poke, "count": 3}) == "（戳了戳你，连着 3 下）"

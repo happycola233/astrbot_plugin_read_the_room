@@ -80,7 +80,7 @@ AstrBot 插件：让机器人像群友一样在 QQ 群里聊天。它看得懂�
 | --- | --- |
 | 总览 | 今天回了多少、问了多少次模型、用了多少 token，以及需要处理的问题 |
 | 决策 | 每一次开口和不开口：理由、模型看到的完整请求、它当时的思考、原话、耗时和 token |
-| 消息 | 全部聊天记录，包括撤回的和「不理的人」说的，图片直接显示。可以按人、日期、内容筛选，往上翻会接着加载 |
+| 消息 | 全部聊天记录，包括撤回的和「不理的人」说的，还有谁戳了谁。图片直接显示，合并转发能点开看全部。可以按人、日期、内容筛选，往上翻会接着加载 |
 | 群友 | 称呼、记忆、日记，都能改；上次整理记忆时模型看到和写下的全部内容 |
 | 图片 | 群里发过的图，和每张图被写成了什么。写错了可以改，也可以重新看一遍 |
 | 提示词 | 人格和所有提示词，都能改 |
@@ -186,4 +186,4 @@ python -m pytest astrbot_plugin_read_the_room/tests
 
 ## 许可证
 
-MIT。小黄脸的名字来自 [Koishi QFace](https://github.com/koishijs/QFace)（MIT，见 `LICENSE-QFace`），页面上有三个图标来自 [Lucide](https://lucide.dev)（ISC，见 `LICENSE-Lucide`）。
+MIT。小黄脸的名字来自 [Koishi QFace](https://github.com/koishijs/QFace)（MIT，见 `LICENSE-QFace`），页面上有五个图标来自 [Lucide](https://lucide.dev)（ISC，见 `LICENSE-Lucide`）。

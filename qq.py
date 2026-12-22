@@ -120,6 +120,63 @@ async def poke(bot: Any, chat: str, uid: str) -> None:
     await asyncio.wait_for(call, POKE_TIMEOUT)
 
 
+async def send_forward(
+    bot: Any,
+    chat: str,
+    messages: list[tuple[str, bytes]],
+    *,
+    uid: str,
+    name: str,
+    title: str,
+    summary: str,
+) -> None:
+    """Send lines with a picture each, folded into one merged forward.
+
+    Args:
+        bot: The QQ connection.
+        chat: The chat it goes to.
+        messages: Text and picture of each message inside.
+        uid: QQ number of the bot, who seems to have written them.
+        name: What the bot is called.
+        title: What the card says at the top.
+        summary: What it says at the bottom.
+
+    Raises:
+        Exception: When QQ refuses or does not answer.
+    """
+    _, kind, target = chat.split(":", 2)
+    group = kind == "GroupMessage"
+    nodes = [
+        {
+            "type": "node",
+            "data": {
+                "user_id": uid,
+                "nickname": name,
+                "content": [
+                    {"type": "text", "data": {"text": text}},
+                    {
+                        "type": "image",
+                        "data": {
+                            "file": f"base64://{base64.b64encode(picture).decode()}"
+                        },
+                    },
+                ],
+            },
+        }
+        for text, picture in messages
+    ]
+    await bot.call_action(
+        "send_group_forward_msg" if group else "send_private_forward_msg",
+        **{"group_id" if group else "user_id": int(target)},
+        messages=nodes,
+        source=title,
+        prompt=title,
+        summary=summary,
+        # QQ shows the first four lines of the card.
+        news=[{"text": text} for text, _ in messages[:4]],
+    )
+
+
 def poke_part(raw: dict[str, Any], names: dict[str, str]) -> tuple[str, Part]:
     """Read a poke notice.
 

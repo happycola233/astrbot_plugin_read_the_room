@@ -7,20 +7,19 @@ import base64
 import json
 import re
 import time
-import zipfile
 from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import aiohttp
 from astrbot.api import logger
+from astrbot.api.event import MessageChain
+from astrbot.api.message_components import Image, Plain
 from astrbot.api.star import Context
 from astrbot.api.web import error_response, json_response, request, stream_response
 
 from .core import memory, prompts
 from .core.context import View, diary_text, gate_prompt, make_view, reply_prompt
-from .core.face_pictures import FACE_ARCHIVES, FACE_SOURCE, unpack_face
 from .core.models import Decision, Message
 from .core.people import (
     ALIAS_LENGTH,
@@ -32,11 +31,12 @@ from .core.people import (
 )
 from .core.render import HISTORY_CHARS, day_key, zone
 from .core.reply import writing_format
+from .core.report import KINDS, NotUnderstood
 from .core.settings import MAX_TEXT, SCHEMA, Settings, clean_config, clean_value
-from .core.statistics import SPANS, Statistics
+from .core.statistics import SPANS
 from .core.store import BY_USER
 from .core.vision import vision_prompt
-from .core.words import IDLE_SECONDS
+from .drawing import STYLES
 
 if TYPE_CHECKING:
     from .main import ReadTheRoom
@@ -44,11 +44,14 @@ if TYPE_CHECKING:
 PAGE_MESSAGES = 80
 # Most previews in one answer.
 MAX_PREVIEWS = 12
-# Most faces in one answer, how long to wait for one from QQ's server, and how
-# long to leave that server alone after it could not be reached.
+# Most faces in one answer.
 MAX_FACES = 40
-FACE_TIMEOUT = 6
-FACE_PAUSE = 600
+# How wide the pictures about a chat are on the page, small and large, and how
+# long they are shown before they are drawn from the latest numbers again.
+SMALL, LARGE = 420, 1080
+SAMPLE_SECONDS = 1800
+MAX_SAMPLES = 120
+TOO_QUIET = "这个聊天的消息太少，画不出来"
 # A bigger original is not sent to the page; it gets the shrunk one.
 MAX_SHOWN = 8 * 1024 * 1024
 MIME = {
@@ -139,12 +142,16 @@ class Panel:
     def __init__(self, plugin: ReadTheRoom, context: Context, name: str):
         self.plugin = plugin
         self.store = plugin.store
-        self.statistics = Statistics(plugin.store)
-        self.faces_paused_until = 0.0
+        self.statistics = plugin.statistics
+        # By chat, kind, look and width: when a picture was drawn, and the file.
+        self.samples: dict[tuple[str, str, str, int], tuple[float, bytes]] = {}
         for path, handler, method, description in (
             ("overview", self.overview, "GET", "有哪些聊天、模型和提醒"),
             ("statistics", self.numbers, "GET", "群聊统计"),
             ("words", self.words, "GET", "群里在聊什么"),
+            ("report", self.report, "GET", "群报有哪些画风、在用哪种"),
+            ("report_picture", self.report_picture, "GET", "群报的样子"),
+            ("send_report", self.send_report, "POST", "把群报的菜单图发出去"),
             ("usage", self.usage, "GET", "每天用了多少 token"),
             ("live", self.live, "GET", "它正在做什么"),
             ("decisions", self.decisions, "GET", "决策记录"),
@@ -299,9 +306,87 @@ class Panel:
             time.time(),
             self.plugin.settings_of(chat).names,
         )
-        words = self.statistics.words
-        asyncio.get_running_loop().call_later(IDLE_SECONDS + 1, words.rest)
+        self.statistics.rest_later()
         return json_response({"words": found})
+
+    # ---- pictures about the chat ----
+
+    @guarded
+    async def report(self) -> Any:
+        """The looks the pictures can have, and which one is used."""
+        settings = self.plugin.settings
+        return json_response(
+            {
+                "on": settings.report,
+                "style": settings.style,
+                "rotate": settings.rotate,
+                "styles": list(STYLES),
+                "kinds": [[kind, name] for kind, (name, _) in KINDS.items()],
+                "missing": self.plugin.missing,
+            }
+        )
+
+    @guarded
+    async def report_picture(self) -> Any:
+        """One kind of picture in one look, from the numbers of a chat."""
+        chat, kind, style = (self._text(key) for key in ("chat", "kind", "style"))
+        if kind not in KINDS or style not in STYLES:
+            return error_response("没有这种图", status_code=404)
+        if self.plugin.missing:
+            return error_response(self.plugin.missing)
+        key = (chat, kind, style, SMALL if self._text("small") else LARGE)
+        kept = self.samples.pop(key, None)
+        if kept is None or time.monotonic() - kept[0] > SAMPLE_SECONDS:
+            try:
+                sample = await asyncio.to_thread(
+                    self.plugin.painter.sample,
+                    chat,
+                    kind,
+                    style,
+                    self.plugin.settings_of(chat).all_names,
+                )
+            except NotUnderstood:
+                return error_response(TOO_QUIET)
+            finally:
+                self.statistics.rest_later()
+            picture = await self.plugin.painter.draw(chat, sample.data, key[-1])
+            kept = (time.monotonic(), picture)
+        self.samples[key] = kept
+        for old in list(self.samples)[:-MAX_SAMPLES]:
+            del self.samples[old]
+        return json_response({"picture": data_url(kept[1], ".webp")})
+
+    @guarded
+    async def send_report(self) -> Any:
+        """Show the members of a chat what they can ask for."""
+        payload = await request.json(default={})
+        chat, text, style = (
+            str(payload.get(key) or "") for key in ("chat", "text", "style")
+        )
+        if style not in STYLES:
+            return error_response("没有这种画风", status_code=404)
+        if self.plugin.missing:
+            return error_response(self.plugin.missing)
+        try:
+            menu = await asyncio.to_thread(
+                self.plugin.painter.sample,
+                chat,
+                "menu",
+                style,
+                self.plugin.settings_of(chat).all_names,
+            )
+        except NotUnderstood:
+            return error_response(TOO_QUIET)
+        finally:
+            self.statistics.rest_later()
+        picture = await self.plugin.draw(chat, menu)
+        words = [Plain(text.strip())] if text.strip() else []
+        sent = await self.plugin.context.send_message(
+            chat, MessageChain([*words, Image.fromBytes(picture)])
+        )
+        if not sent:
+            return error_response("没发出去：找不到这个聊天的 QQ 连接")
+        return json_response({"sent": True})
 
     @guarded
     async def usage(self) -> Any:
@@ -900,50 +985,11 @@ class Panel:
     @guarded
     async def faces(self) -> Any:
         """QQ's current pictures of some small faces, as data URLs by name."""
-        names = [
-            name
-            for name in self._text("names").split(",")[:MAX_FACES]
-            if name in FACE_ARCHIVES
-        ]
-        timeout = aiohttp.ClientTimeout(total=FACE_TIMEOUT)
-        async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
-            found = await asyncio.gather(*(self._face(session, n) for n in names))
+        names = self._text("names").split(",")[:MAX_FACES]
+        found = await self.plugin.qq_pictures.faces(names)
         return json_response(
-            {
-                name: data_url(data, ".webp")
-                for name, data in zip(names, found, strict=True)
-                if data
-            }
+            {name: data_url(path.read_bytes(), ".webp") for name, path in found.items()}
         )
-
-    async def _face(self, session: aiohttp.ClientSession, name: str) -> bytes | None:
-        """One face, fetched from QQ's server the first time it is shown."""
-        archive = FACE_ARCHIVES[name]
-        path = self.plugin.captioner.files.faces / f"{archive}.webp"
-        if path.is_file():
-            return path.read_bytes()
-        if time.time() < self.faces_paused_until:
-            return None
-        try:
-            async with session.get(FACE_SOURCE.format(archive)) as response:
-                response.raise_for_status()
-                packed = await response.read()
-            data = await asyncio.to_thread(unpack_face, archive, packed)
-        except (aiohttp.ClientConnectionError, TimeoutError) as error:
-            if time.time() >= self.faces_paused_until:
-                logger.warning(f"Could not reach QQ's server for its faces: {error!r}")
-            self.faces_paused_until = time.time() + FACE_PAUSE
-            return None
-        except (
-            aiohttp.ClientError,
-            OSError,
-            KeyError,
-            zipfile.BadZipFile,
-        ) as error:
-            logger.warning(f"QQ's picture of /{name} cannot be used: {error!r}")
-            return None
-        path.write_bytes(data)
-        return data
 
     @guarded
     async def thumb(self) -> Any:
@@ -1133,6 +1179,7 @@ class Panel:
             new_from=recent.messages[-min(3, len(recent.messages))].no,
             joined=0,
             texts=texts,
+            report=settings.report,
         )
         learn = memory.memory_prompt(
             self.store, chat, recent, bot, day=day_key(time.time()), texts=texts

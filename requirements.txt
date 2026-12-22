@@ -1,0 +1,2 @@
+# Draws the pictures about a chat. Pillow, numpy and jieba come with AstrBot.
+resvg-py~=0.5.0

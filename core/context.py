@@ -231,6 +231,7 @@ def gate_prompt(
     joined: int,
     texts: prompts.Texts = prompts.BUILTIN,
     poked: bool = False,
+    report: bool = False,
 ) -> tuple[str, str]:
     """System and user prompt that ask whether to speak.
 
@@ -242,12 +243,13 @@ def gate_prompt(
         joined: How often the bot joined in by itself in the last hour.
         texts: The editable texts.
         poked: Whether somebody poked the bot and it may poke back.
+        report: Whether the bot can draw the numbers of the chat.
 
     Returns:
         The two prompts.
     """
     return (
-        gate_system(bot, level, texts),
+        gate_system(bot, level, texts, report),
         gate_user(
             view.log,
             view.messages,

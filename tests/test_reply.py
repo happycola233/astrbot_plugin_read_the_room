@@ -14,6 +14,8 @@ from astrbot_plugin_read_the_room.core.reply import (
     limit_faces,
     parse_reply,
     split_quotes,
+    with_pictures,
+    without_pictures,
 )
 
 from .helpers import CHAT, HUA, LI, NOON, WANG, chat_with, message
@@ -282,3 +284,27 @@ def test_people_cannot_fake_the_bots_own_lines():
     assert not any(
         line.startswith("#9") or line.startswith("#1 12:00 云朵(你)") for line in lines
     )
+
+
+@pytest.mark.parametrize(
+    ("text", "sent"),
+    [
+        ("看图\n[图1]\n还有这张 【图 2】", "看图[图1]还有这张[图2]"),
+        # Forgotten, written twice, made up, or with a remark of the model.
+        ("看图", "看图[图1][图2]"),
+        ("[图2]先看这个[图2]", "[图2]先看这个[图1]"),
+        ("看图[图1：发言榜][图3]", "看图[图1][图2]"),
+        # One message, except for the answer to somebody else.
+        ("看图[分段]还有这张[图1][分段]完了[图2]", "看图\n还有这张[图1]完了[图2]"),
+        ("看图[图1][图2][分段][#9]在呢", "看图[图1][图2][分段][#9]在呢"),
+    ],
+)
+def test_every_picture_goes_out_exactly_once(text, sent):
+    assert with_pictures(text, [1, 2]) == sent
+
+
+def test_places_of_pictures_never_show_up_as_text():
+    assert without_pictures("都在这了[图1][分段][图2][分段]慢慢看") == (
+        "都在这了[分段]慢慢看"
+    )
+    assert without_pictures("在呢[分段]咋了") == "在呢[分段]咋了"

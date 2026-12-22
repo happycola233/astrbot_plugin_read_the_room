@@ -173,12 +173,12 @@ def test_when_space_runs_out_the_models_lose_their_pictures_last(tmp_path):
 
 def test_a_face_comes_out_of_its_archive_small_and_see_through():
     drawn, archive = io.BytesIO(), io.BytesIO()
-    Image.new("RGBA", (128, 128), (255, 200, 0, 0)).save(drawn, "PNG")
+    Image.new("RGBA", (200, 200), (255, 200, 0, 0)).save(drawn, "PNG")
     with zipfile.ZipFile(archive, "w") as files:
         # Some archives hold a second picture for lists.
         files.writestr("5/png/5_0.png", b"not this one")
         files.writestr("5/png/5.png", drawn.getvalue())
     face = unpack_face("5_base_1712825561", archive.getvalue())
     with Image.open(io.BytesIO(face)) as image:
-        assert image.format == "WEBP" and image.size == (84, 84)
+        assert image.format == "WEBP" and image.size == (128, 128)
         assert image.convert("RGBA").getpixel((40, 40))[3] == 0

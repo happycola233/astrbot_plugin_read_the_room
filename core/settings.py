@@ -33,6 +33,8 @@ def clean_value(spec: dict[str, Any], value: Any) -> Any:
     kind = spec["type"]
     if value is None:
         return default
+    if options := spec.get("options"):
+        return value if value in options else default
     if kind == "bool":
         return value if isinstance(value, bool) else default
     if kind == "int":
@@ -90,6 +92,9 @@ class Settings:
     limit_faces: bool = True
     pokes: bool = True
     recall: bool = True
+    report: bool = True
+    style: str = ""
+    rotate: bool = False
     memory: bool = True
     memory_every: int = 100
     # The editable prompts, built-in where the user wrote nothing.
@@ -100,11 +105,15 @@ class Settings:
         """What the bot is called in the chat log."""
         return self.names[0] if self.names else "机器人"
 
+    @property
+    def all_names(self) -> list[str]:
+        """What the bot is called, the usual name first."""
+        return self.names or [self.bot]
+
     def heard(self, phrase: str, said: str) -> bool:
         """Whether a text holds a phrase, with any of the bot's names for {bot}."""
-        names = self.names or [self.bot]
         return bool(phrase) and any(
-            phrase.replace("{bot}", name) in said for name in names
+            phrase.replace("{bot}", name) in said for name in self.all_names
         )
 
     @classmethod

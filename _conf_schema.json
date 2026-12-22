@@ -178,6 +178,32 @@
       }
     }
   },
+  "report": {
+    "type": "object",
+    "description": "群报",
+    "hint": "群友用平常的话问群里的数据，它就画成图发出来。",
+    "items": {
+      "report": {
+        "type": "bool",
+        "description": "把群里的统计画成图",
+        "default": true,
+        "hint": "问「谁话最多」「看看我的」「我和谁熟不熟」都行，问「你能看什么」会发一张菜单图。只看得到这个群自己的数据。"
+      },
+      "style": {
+        "type": "string",
+        "description": "画风",
+        "default": "泡泡",
+        "options": ["泡泡", "大字", "抽卡", "结算", "漫画", "格子"],
+        "hint": "群友没点名要哪种时用它。插件自己的页面里能看到每种的样子。"
+      },
+      "rotate": {
+        "type": "bool",
+        "description": "六种画风轮着来",
+        "default": false,
+        "hint": "群友没点名时，每次换一种。"
+      }
+    }
+  },
   "memory": {
     "type": "object",
     "description": "记忆",

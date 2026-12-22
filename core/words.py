@@ -42,6 +42,10 @@ MADE_UP = re.compile(
     r"[我你他她它您谁这那哪啥几每某太很好真不没有在就都也还又再才把被给让跟和与或可会能要想"
     r"去来到从向对该本其此是个了的吧吗呢啊么着过得地上下里中前后].|.[我你他她它的了吗吧呢啊是个着过得啦嘛]"
 )
+# How many of something: 五个, 两张, 十几块.
+AMOUNT = re.compile(
+    r"[零一二两三四五六七八九十百千万亿几半多]+[个次天年月日号点张条块只位句元岁分秒种]*"
+)
 # Without use for this long, the dictionary gives its 60 MB back.
 IDLE_SECONDS = 600
 
@@ -93,7 +97,9 @@ class WordCounter:
             found.update(
                 word
                 for word in words
-                if word.lower() not in EVERYDAY and not SOUND.fullmatch(word)
+                if word.lower() not in EVERYDAY
+                and not SOUND.fullmatch(word)
+                and not AMOUNT.fullmatch(word)
             )
         return found
 

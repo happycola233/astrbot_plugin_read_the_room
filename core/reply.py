@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Container, Sequence
+from collections.abc import Callable, Container, Iterable, Sequence
 from dataclasses import dataclass
 
 from . import prompts
@@ -53,6 +53,10 @@ LOG_HEAD_PATTERN = re.compile(
 )
 LOG_NOTE_PATTERN = re.compile(
     r"[\[【](?:图片|语音|视频|表情包|分享|文件)(?:[:：][^\[\]【】]*)?[\]】]"
+)
+# Where a picture about the chat goes: [图1].
+PICTURE_PATTERN = re.compile(
+    r"\s*[\[【]\s*图\s*(\d{1,2})(?:\s*[：:，,][^\[\]【】\n]{0,40})?\s*[\]】]\s*"
 )
 # A small QQ face, written the way QQ 消息增强 understands it.
 FACE_PATTERN = re.compile(
@@ -374,6 +378,40 @@ def split_quotes(
         result.append(("" if mid == previous else mid, QUOTE_PATTERN.sub("", piece)))
         previous = mid or previous
     return result
+
+
+def with_pictures(text: str, numbers: Iterable[int]) -> str:
+    """Put a reply and its pictures into one message.
+
+    Only the answer to somebody else, which begins with a quote of its own,
+    still becomes another message.
+
+    Args:
+        text: Reply text with ``[分段]``, ``[#n]`` and ``[图n]`` markers.
+        numbers: The pictures that go with it.
+
+    Returns:
+        The text with exactly one ``[图n]`` for each picture; those the model
+        forgot are at the end.
+    """
+    left = list(numbers)
+
+    def place(match: re.Match) -> str:
+        number = int(match.group(1))
+        if number not in left:
+            return " "
+        left.remove(number)
+        return f"[图{number}]"
+
+    text = re.sub(rf"{re.escape(SPLIT)}(?!\[#)", "\n", text)
+    text = PICTURE_PATTERN.sub(place, text).strip()
+    return text + "".join(f"[图{number}]" for number in left)
+
+
+def without_pictures(text: str) -> str:
+    """A reply without the places of its pictures, which are sent apart."""
+    pieces = (PICTURE_PATTERN.sub(" ", piece).strip() for piece in text.split(SPLIT))
+    return SPLIT.join(piece for piece in pieces if piece)
 
 
 def drop_parts(text: str, numbers: set[int]) -> str:

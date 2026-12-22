@@ -1,7 +1,7 @@
 """QQ's own pictures of its small faces, in the look of the current QQ.
 
 QQ publishes every face as an archive on its own server. The pictures are not
-part of this plugin: each one is fetched when the page first shows it.
+part of this plugin: each one is fetched when it is first needed.
 
 The table is generated from Koishi QFace (MIT License, see LICENSE-QFace):
 https://github.com/koishijs/QFace
@@ -13,8 +13,8 @@ import zipfile
 from PIL import Image
 
 FACE_SOURCE = "https://wa.qq.com/qgif-web-permanent/sysemoji/v1/singleres/{}.zip"
-# Sharp enough for three times the size they are shown at.
-FACE_SIDE = 84
+# The page shows them small, the pictures about a chat about this large.
+FACE_SIDE = 128
 # The names of the archives by face, with the time of publishing. Faces that
 # are missing here only have an older picture elsewhere.
 FACE_ARCHIVES: dict[str, str] = {

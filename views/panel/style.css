@@ -2202,6 +2202,112 @@ button.quote:hover .ico {
   margin-top: 6px;
 }
 
+/* ---- pictures about the chat ---- */
+
+.look-kinds {
+  display: flex;
+  padding: 2px 22px 16px;
+}
+
+.looks {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 12px;
+  padding: 0 22px 18px;
+}
+
+.look {
+  padding: 10px;
+  background: var(--raised);
+  border-radius: var(--r-menu);
+}
+
+.look.used {
+  background: var(--tonal);
+}
+
+.look-shot {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 9 / 16;
+  overflow: hidden;
+  text-align: center;
+  background: var(--press);
+  border-radius: 10px;
+}
+
+.look-shot img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top;
+  transition: transform 0.25s;
+}
+
+.look-shot:hover img {
+  transform: scale(1.03);
+}
+
+.look-text {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 2px 2px;
+}
+
+.look-text h3 {
+  font-weight: 600;
+  line-height: 32px;
+}
+
+.look-text .btn {
+  background: var(--card);
+}
+
+.look-text p {
+  width: 100%;
+  color: var(--faint);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.looks + .setting {
+  border-top: 1px solid var(--line);
+}
+
+.dialog .look-kinds {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 0 0 12px;
+  background: var(--float);
+}
+
+.look-large {
+  display: grid;
+  place-items: center;
+  min-height: 60dvh;
+}
+
+.look-large img {
+  width: 100%;
+  max-width: 560px;
+  border-radius: var(--r-menu);
+}
+
+.dialog > footer div.left {
+  display: flex;
+  gap: 8px;
+}
+
+.dialog > footer #invite {
+  flex: 1;
+  height: 36px;
+}
+
 /* ---- settings and prompts, laid out like AstrBot's settings ---- */
 
 .settings {
@@ -2709,6 +2815,10 @@ input[type="range"]::-moz-range-thumb {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .looks {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
   .pairs {
     max-width: none;
     min-height: 0;
@@ -2857,6 +2967,28 @@ input[type="range"]::-moz-range-thumb {
 
   .picture-edit {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .look-kinds {
+    padding-inline: 16px;
+  }
+
+  .looks {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    padding: 0 12px 14px;
+  }
+
+  .look {
+    padding: 8px;
+  }
+
+  .dialog > footer:has(#invite) {
+    flex-wrap: wrap;
+  }
+
+  .dialog > footer #invite {
+    flex: 1 0 100%;
   }
 
   .settings {

@@ -27,6 +27,7 @@ import {
 } from "./ui.js";
 import { withFaces } from "./faces.js";
 import { SPANS, board, peopleTable, personCard, watchRing } from "./overview.js";
+import { reportTab } from "./report.js";
 
 const bridge = window.AstrBotPluginView;
 const view = $("view");
@@ -49,6 +50,7 @@ const TOOLS = {
   look_at_web_page: "看网页的样子",
   search_chat: "翻聊天记录",
   look_at_picture: "看图",
+  draw_report: "画群报",
   remember: "记事情",
   forget: "忘掉事情",
   qq_avatar: "看头像",
@@ -1430,7 +1432,8 @@ function settingRow(group, key, spec) {
 }
 
 function renderSettings() {
-  const groups = Object.entries(state.settings.schema).filter(([group]) => group !== "prompts");
+  // These two have a page of their own.
+  const groups = Object.entries(state.settings.schema).filter(([group]) => !["prompts", "report"].includes(group));
   const sections = groups
     .map(
       ([group, spec]) => `<section class="card outlined" id="set-${group}">
@@ -1542,6 +1545,13 @@ function setPrompt(key, text, field = null) {
 
 // ---- tabs ----
 
+const report = reportTab(bridge, currentChat, (values) => {
+  // The settings page must not take this for an unsaved change.
+  if (!state.settings) return;
+  state.settings.values.report = values.report;
+  state.draft.report = structuredClone(values.report);
+});
+
 const TABS = {
   overview: {
     load: async () => {
@@ -1557,6 +1567,7 @@ const TABS = {
   chat: { load: () => loadChat(), render: () => renderChat(), more: moreChat, rows: 12 },
   memory: { load: () => loadMemory(), render: renderMemory, rows: 8 },
   images: { load: () => loadImages(), render: renderImages, more: moreImages, rows: 8 },
+  report: report.tab,
   prompts: { load: () => loadSettings(), render: renderPrompts, rows: 10 },
   settings: { load: () => loadSettings(), render: renderSettings, rows: 10 },
 };
@@ -1587,7 +1598,10 @@ async function show(tab = state.tab, { fresh = false } = {}) {
 // ---- actions ----
 
 const actions = {
-  refresh: (button) => attempt(button, () => Promise.all([loadOverview(), show()])),
+  refresh: (button) => {
+    report.forget();
+    return attempt(button, () => Promise.all([loadOverview(), show()]));
+  },
   go: (button) => {
     if (button.dataset.value === "decisions") state.kind = "";
     return show(button.dataset.value);
@@ -1656,6 +1670,7 @@ const actions = {
   },
   "close-drawer": () => $("drawer").close(),
   ...dialogActions,
+  ...report.actions,
   copy: (button) => copy(button.nextElementSibling.textContent),
   "to-end": () => {
     const log = $("log");

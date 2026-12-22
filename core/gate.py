@@ -33,21 +33,27 @@ def speak_lines(text: str, level: int) -> str:
     return "\n".join(lines[: math.ceil(len(lines) * (level + 1) / 6)])
 
 
-def gate_system(bot: str, level: int, texts: prompts.Texts) -> str:
+def gate_system(
+    bot: str, level: int, texts: prompts.Texts, report: bool = False
+) -> str:
     """System prompt of the deciding model.
 
     Args:
         bot: The bot's name.
         level: How talkative the bot is, 1 to 5.
         texts: The editable texts.
+        report: Whether the bot can draw the numbers of the chat.
 
     Returns:
         The prompt.
     """
+    speak = speak_lines(prompts.own(texts, "speak", bot), level)
+    if report and level > 1:
+        speak += "\n" + prompts.GATE_REPORT.format(bot=bot)
     rules = prompts.GATE_SYSTEM.format(
         bot=bot,
         brief=prompts.own(texts, "brief", bot),
-        speak=speak_lines(prompts.own(texts, "speak", bot), level),
+        speak=speak,
         quiet=prompts.own(texts, "quiet", bot),
         doubt=prompts.DOUBT.get(level, prompts.DOUBT[3]),
     )

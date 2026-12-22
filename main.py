@@ -27,13 +27,15 @@ from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.message_components import At, Plain, Reply
+from astrbot.api.message_components import At, Image, Plain, Reply
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools, register
+from astrbot.core import pip_installer
 from astrbot.core.agent.message import TextPart
 from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
 from astrbot.core.star.filter.command import CommandFilter
 from astrbot.core.star.filter.command_group import CommandGroupFilter
+from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 from astrbot.core.utils.io import download_image_by_url
 from astrbot.core.utils.plugin_scope import current_plugin_id
 from mcp.types import CallToolResult, ImageContent, TextContent
@@ -57,8 +59,10 @@ from .core.lookup import look_up
 from .core.loop import ChatLoop, Held, Run, Timing
 from .core.models import Attached, Decision, Fix, Message
 from .core.models import Reply as ParsedReply
+from .core.painter import ROOT, Painter, Picture, can_draw
 from .core.people import clean_name, identify, name_index
-from .core.pictures import look_closely
+from .core.pictures import image_key, look_closely
+from .core.qq_pictures import QQPictures
 from .core.records import lookups, note_text, tool_lookups
 from .core.render import day_key, span_label, use_zone
 from .core.reply import (
@@ -68,7 +72,10 @@ from .core.reply import (
     limit_faces,
     parse_reply,
     split_quotes,
+    with_pictures,
+    without_pictures,
 )
+from .core.report import MAX_PICTURES, NotUnderstood
 from .core.segments import (
     forward_bodies,
     forward_items,
@@ -76,8 +83,10 @@ from .core.segments import (
     voice_transcript,
 )
 from .core.settings import Settings
+from .core.statistics import Statistics
 from .core.store import BY_BOT, BY_USER, Store
 from .core.vision import Captioner, clean_caption, vision_prompt
+from .drawing import STYLES
 from .panel import Panel
 
 PLUGIN_NAME = "astrbot_plugin_read_the_room"
@@ -101,6 +110,9 @@ FORWARD_WAIT = 25
 MAX_DESCRIBED = 20
 # So often the model may look at a picture itself for one reply.
 MAX_LOOKS = 4
+# So many pictures about the chat go into one message with the words of a
+# reply; more would fill the screen, so they are folded into a merged forward.
+TOGETHER = 3
 # Forwards inside forwards are opened this deep.
 FORWARD_DEPTH = 3
 # After a start, forwards of the last days that could not be opened are retried.
@@ -150,6 +162,7 @@ POKE_TOOLS = ("qq_poke",)
 # Ours knows people by the names in the log, and shows the picture itself.
 AVATAR_TOOLS = ("qq_avatar",)
 LOOK_TOOL = "look_at_picture"
+REPORT_TOOL = "draw_report"
 AVATAR_URL = "https://q1.qlogo.cn/g?b=qq&nk={uid}&s=640"
 # AstrBot's own ways to answer in groups: a bare "@bot", and joining in by chance.
 BUILTIN_STAR = "builtin_stars.astrbot.main"
@@ -160,7 +173,7 @@ BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
     PLUGIN_NAME,
     "happycola233",
     "让机器人像群友一样聊天：看懂上下文和图片，自己判断什么时候开口，记得自己说过什么",
-    "1.6.2",
+    "1.7.0",
 )
 class ReadTheRoom(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -172,6 +185,20 @@ class ReadTheRoom(Star):
         self.captioner = Captioner(
             self.store, data / "images", self._describe, on_error=logger.warning
         )
+        self.statistics = Statistics(self.store)
+        self.qq_pictures = QQPictures(
+            self.captioner.files.faces,
+            data / "avatars",
+            AVATAR_URL,
+            on_error=logger.warning,
+        )
+        self.painter = Painter(
+            self.store, self.statistics, self.captioner.files, self.qq_pictures
+        )
+        # What the pictures say that were drawn lately, by picture key.
+        self.drawn: dict[str, str] = {}
+        # Why pictures cannot be drawn.
+        self.missing = ""
         self.recorder = qq.SendRecorder(self._record_sent)
         self.loops: dict[str, ChatLoop] = {}
         # Picture downloads by message ID.
@@ -189,6 +216,27 @@ class ReadTheRoom(Star):
         self.panel = Panel(self, context, PLUGIN_NAME)
         for platform in context.platform_manager.platform_insts:
             self._watch(platform)
+
+    async def initialize(self):
+        """Fetch what drawing needs if it is not there.
+
+        AstrBot installs it together with the plugin, but it is gone after an
+        update of AstrBot's container.
+        """
+        if not can_draw():
+            self.missing = "画图要用的组件还在装"
+            self._spawn(self._install())
+
+    async def _install(self) -> None:
+        try:
+            await pip_installer.install(
+                requirements_path=str(ROOT / "requirements.txt")
+            )
+        except Exception as error:
+            logger.warning(f"Could not install what drawing needs: {error}")
+            self.missing = f"画图要用的组件没装上：{error}"
+        else:
+            self.missing = "" if can_draw() else "画图要用的组件装了，但是找不到"
 
     async def terminate(self):
         """Stop background work and put the QQ connection back as it was."""
@@ -994,6 +1042,7 @@ class ReadTheRoom(Star):
             joined=self.store.replies_since(chat, time.time() - 3600, "gate"),
             texts=await self.texts_of(chat, settings),
             poked=bool(pokes),
+            report=settings.report and not self.missing,
         )
         data: dict[str, Any] = {"system": system, "log": prompt}
         try:
@@ -1176,6 +1225,7 @@ class ReadTheRoom(Star):
             *(AVATAR_TOOLS if features.look else (LOOK_TOOL,)),
             # Ours knows messages by number, the other needs them quoted.
             "qq_recall" if settings.recall else "recall_message",
+            *(() if settings.report else (REPORT_TOOL,)),
         ]
         for name in spare if req.func_tool is not None else ():
             req.func_tool.remove_tool(name)
@@ -1199,8 +1249,12 @@ class ReadTheRoom(Star):
         req.system_prompt = f"{req.system_prompt or ''}\n\n{built.rules}".strip()
         req.contexts = self._contexts(req, built.log)
         self._drop_redundant(req)
-        if req.func_tool is not None and not features.look:
-            req.func_tool.remove_tool(LOOK_TOOL)
+        spare = [
+            *(() if features.look else (LOOK_TOOL,)),
+            *(() if settings.report else (REPORT_TOOL,)),
+        ]
+        for name in spare if req.func_tool is not None else ():
+            req.func_tool.remove_tool(name)
 
     @staticmethod
     def _contexts(req: ProviderRequest, log: str) -> list[dict[str, Any]]:
@@ -1307,6 +1361,23 @@ class ReadTheRoom(Star):
             "seconds": round(time.time() - run.data.get("written_at", time.time()), 1),
         }
 
+    @filter.on_llm_response(priority=-100000)
+    async def keep_pictures(self, event: AstrMessageEvent, response: LLMResponse):
+        """Have something to send when the model only drew and said nothing.
+
+        AstrBot drops an empty answer, and the pictures would go with it. Runs
+        after GPT 联网, which takes remarks out that nobody should see.
+
+        Args:
+            event: The event that carries the reply.
+            response: The model's final answer.
+        """
+        run: Run | None = event.get_extra(RUN_KEY)
+        if run is None or not run.data.get("pictures"):
+            return
+        if not (response.completion_text or "").strip():
+            response.completion_text = "[图1]"
+
     @filter.on_agent_done()
     async def keep_outcome(
         self, event: AstrMessageEvent, run_context: Any, response: LLMResponse | None
@@ -1352,15 +1423,22 @@ class ReadTheRoom(Star):
         result = event.get_result()
         if run is None or result is None or not result.is_llm_result():
             return
+        pictures: list[Picture] = run.data.get("pictures", [])
         if run.data.get("end") == "error":
             logger.warning(f"[{run.chat}] No reply: {run.data.get('error')}")
             excuse = event.get_extra(PERSONA_ERROR_EXTRA)
-            result.chain = [Plain(excuse)] if excuse and run.called else []
-            return
+            excuse = excuse if run.called and not pictures else ""
+            result.chain = [Plain(excuse)] if excuse else []
+            if not pictures:
+                return
+            # What somebody asked to see is there, only the words are missing.
         if self.muted_until(run.chat) > time.time():
             run.data["state"] = "muted"
             result.chain = []
             return
+        if 0 < len(pictures) <= TOGETHER:
+            # Whoever asked may still add something meanwhile.
+            await self._wait_for(run, pictures)
         if not self.loop_of(run.chat).may_send(run):
             result.chain = []
             return
@@ -1373,6 +1451,15 @@ class ReadTheRoom(Star):
             run.data.setdefault("state", "silent")
             result.chain = []
             return
+        if 0 < len(pictures) <= TOGETHER:
+            reply.text = with_pictures(reply.text, [one.number for one in pictures])
+        else:
+            reply.text = without_pictures(reply.text)
+        if pictures and not reply.text and not others:
+            # Without words nothing else is sent that they could follow.
+            result.chain = []
+            await self._send_folded(event, run)
+            return
         if not reply.text and (reply.sticker or reply.pokes) and not others:
             result.chain = []
             if not await self._send_extras(event, run, reply) and run.called:
@@ -1381,7 +1468,10 @@ class ReadTheRoom(Star):
                 result.chain = [Plain(f"/{face}")]
             reply.sticker, reply.pokes = "", []
             return
-        result.chain = [*self._chain(event, run, reply.text), *others]
+        result.chain = [
+            *self._insert(self._chain(event, run, reply.text), pictures),
+            *others,
+        ]
 
     def _parse(self, run: Run, text: str) -> ParsedReply:
         """Clean the model's text and apply the rules it tends to forget."""
@@ -1475,10 +1565,93 @@ class ReadTheRoom(Star):
             return
         run: Run | None = event.get_extra(RUN_KEY)
         reply: ParsedReply | None = run.data.get("reply") if run is not None else None
+        if reply is not None and len(run.data.get("pictures", [])) > TOGETHER:
+            await self._send_folded(event, run)
         if reply is not None and (reply.sticker or reply.pokes):
             asked = ParsedReply(sticker=reply.sticker, pokes=reply.pokes)
             reply.sticker, reply.pokes = "", []
             await self._send_extras(event, run, asked)
+
+    # ---- pictures about the chat ----
+
+    async def draw(self, chat: str, picture: Picture) -> bytes:
+        """Draw a picture, and remember what it says for when it is sent."""
+        data = await self.painter.draw(chat, picture.data)
+        self.drawn[image_key(data)] = clean_caption(picture.caption)
+        for old in list(self.drawn)[:-100]:
+            del self.drawn[old]
+        return data
+
+    async def _wait_for(self, run: Run, pictures: list[Picture]) -> None:
+        run.data["tool"] = REPORT_TOOL
+        await asyncio.wait([one.drawing for one in pictures if one.drawing])
+        run.data.pop("tool", None)
+
+    @staticmethod
+    def _finished(picture: Picture) -> bytes | None:
+        """The drawn picture, or None when that did not work."""
+        done = picture.drawing
+        if done is None or not done.done() or done.cancelled():
+            return None
+        if error := done.exception():
+            logger.warning(f"Could not draw a picture: {error}")
+            return None
+        return done.result()
+
+    def _insert(self, chain: list[Any], pictures: list[Picture]) -> list[Any]:
+        """Put the pictures of a reply where its text says they go."""
+        numbered = {one.number: one for one in pictures}
+        result: list[Any] = []
+        for piece in chain:
+            if not isinstance(piece, Plain) or not pictures:
+                result.append(piece)
+                continue
+            for index, words in enumerate(re.split(r"\[图(\d+)\]", piece.text)):
+                if index % 2 == 0:
+                    result += [Plain(words)] if words else []
+                    continue
+                picture = numbered[int(words)]
+                data = self._finished(picture)
+                # The numbers are still worth something without the picture.
+                result.append(
+                    Image.fromBytes(data)
+                    if data
+                    else Plain(f"\n（图没画成）{picture.facts}\n")
+                )
+        return result
+
+    async def _send_folded(self, event: AstrMessageEvent, run: Run) -> None:
+        """Send many pictures as one merged forward."""
+        pictures: list[Picture] = run.data.pop("pictures")
+        await self._wait_for(run, pictures)
+        run.data["pictures"] = []
+        ready = [
+            (one.heading(pictures), data)
+            for one in pictures
+            if (data := self._finished(one)) is not None
+        ]
+        if not ready:
+            run.data["error"] = "图都没画成"
+            return
+        bot = self.settings_of(run.chat).bot
+        when = pictures[0].data["when"]["name"]
+        try:
+            await qq.send_forward(
+                event.bot,
+                run.chat,
+                ready,
+                uid=self.store.get_meta(f"me:{run.chat}"),
+                name=bot,
+                title=f"{bot}的群报，{when}",
+                summary=f"一共 {len(ready)} 张，点开看",
+            )
+        except Exception as error:
+            logger.warning(f"[{run.chat}] Could not send a merged forward: {error}")
+            for at in range(0, len(ready), TOGETHER):
+                chain: list[Any] = []
+                for text, data in ready[at : at + TOGETHER]:
+                    chain += [Plain(text), Image.fromBytes(data)]
+                await event.send(MessageChain(chain))
 
     async def _send_extras(
         self, event: AstrMessageEvent, run: Run, reply: ParsedReply
@@ -1554,6 +1727,9 @@ class ReadTheRoom(Star):
 
     def _finish(self, run: Run, event: AstrMessageEvent) -> None:
         """The event is through; write down how it went and let the chat go on."""
+        for picture in run.data.get("pictures", []):
+            # Nobody waits for it any more, if it is not done yet.
+            picture.drawing.cancel()
         sent: list[Message] = run.data.get("sent", [])
         reply: ParsedReply | None = run.data.get("reply")
         if sent:
@@ -1661,25 +1837,30 @@ class ReadTheRoom(Star):
             is_self=True,
             note=note,
         )
-        caption = run.data.pop("sticker", "") if run is not None else ""
-        pictures = [(part, qq.image_bytes(part)) for part in message.images()]
+        meaning = run.data.pop("sticker", "") if run is not None else ""
+        pictures = []
         for part in message.images():
+            data = qq.image_bytes(part)
+            caption = meaning
+            if data and self.drawn:
+                caption = self.drawn.get(image_key(data), meaning)
             part.pop("url", None)
             part.pop("file", None)
             # Readable at once, also while the picture is being looked at.
             part["hint"] = caption or part.get("hint") or ""
+            pictures.append((part, data, caption))
         self.store.add(message)
         if run is not None:
             run.data.setdefault("sent", []).append(message)
             run.data.setdefault("sent_at", time.monotonic())
             self.loop_of(chat).answered(run)
-        if any(data for _, data in pictures):
-            self._spawn(self._keep_own_images(message, pictures, caption))
+        if any(data for _, data, _ in pictures):
+            self._spawn(self._keep_own_images(message, pictures))
 
     async def _keep_own_images(
-        self, message: Message, pictures: list[tuple[Any, bytes | None]], caption: str
+        self, message: Message, pictures: list[tuple[Any, bytes | None, str]]
     ) -> None:
-        for part, data in pictures:
+        for part, data, caption in pictures:
             if data is None:
                 continue
             try:
@@ -1987,6 +2168,94 @@ class ReadTheRoom(Star):
         # With the link, AstrBot's own tool can send it when somebody wants that.
         text = f"这是{name}现在的 QQ 头像，链接是 {url} 。{prompts.LOOKED}"
         return Answer(text, look.views), f"看了{name}的头像"
+
+    @filter.llm_tool(name=REPORT_TOOL)
+    async def draw_report(
+        self,
+        event: AstrMessageEvent,
+        what: str = "",
+        when: str = "",
+        who: str = "",
+        style: str = "",
+        number: int = 0,
+    ):
+        """把这个聊天的统计画成图发出来，数字都是现算的。有人好奇群里的数据时用：来个群报、谁话最多、我排第几、谁和谁玩得好、我和谁熟不熟、看看我的、谁是夜猫子、最近都在聊什么、爱用什么表情、几点最热闹，或者问你能看什么数据。换个画风、换个时间、换个人重画刚才那张，也用它。想知道某件事的经过、谁说过什么，用 search_chat。
+
+        Args:
+            what(string): 画什么。从这些词里挑，照着写，不用自己描述，要好几种就用顿号隔开：总览（群里整体怎么样、来个群报）、发言榜、关系图（谁和谁玩得好）、称号（谁是夜猫子、谁最爱撤回，也可以直接写那个称号）、热词（都在聊什么）、表情、时段（几点热闹）、个人图（一个人的）、两个人（两个人熟不熟）、菜单（问你能看什么数据）。全都要就只写「全套」。
+            when(string): 哪段时间，比如「今天」「昨天」「上周」「近 30 天」「12-20」「全部」。没说就留空，是近 7 天。
+            who(string): 只看某个人、某两个人时，填名字或 QQ 号，用顿号隔开，问的人说「我」就写「我」。不是就留空。
+            style(string): 画风，有泡泡、大字、抽卡、结算、漫画、格子。有人点了哪种就填哪种，说换一个就填「换一个」，六种都要就填「都要」；接着刚才那张图往下问，就跟它一样。别的时候留空。
+            number(number): 是哪条消息要看的，填编号，就是聊天记录里 # 后面的数字。
+        """
+        chat, run = self._chat_here(event), event.get_extra(RUN_KEY)
+        settings = self.settings_of(chat)
+        if not settings.report:
+            return "没画：这个功能关着。"
+        made: list[Picture] = run.data.setdefault("pictures", []) if run else []
+        room = MAX_PICTURES - len(made)
+        if room <= 0:
+            return f"没画：这次已经有 {len(made)} 张了，不能再多。"
+        try:
+            pictures = await asyncio.to_thread(
+                self.painter.ask,
+                chat,
+                names=settings.all_names,
+                usual=self.usual_style(chat, settings),
+                asker=self._asker(event, int(number or 0)) or None,
+                what=str(what or ""),
+                when=str(when or ""),
+                who=str(who or ""),
+                style=str(style or ""),
+            )
+        except NotUnderstood as reason:
+            return f"没画：{reason}"
+        finally:
+            self.statistics.rest_later()
+        pictures = pictures[:room]
+        if self.missing:
+            said = "\n".join(f"{one.name}：{one.facts}" for one in pictures)
+            return prompts.REPORT_WORDS.format(pictures=said)
+        self.store.set_meta(f"report:{chat}", pictures[-1].data["style"])
+        if run is None:
+            return await self._draw_files(chat, pictures)
+        for picture in pictures:
+            made.append(picture)
+            picture.number = len(made)
+            picture.drawing = self._spawn(self.draw(chat, picture))
+        where = prompts.REPORT_MANY
+        if len(made) <= TOGETHER:
+            marks = " ".join(f"[图{one.number}]" for one in made)
+            where = prompts.REPORT_ONE if len(made) == 1 else prompts.REPORT_FEW
+            where = where.format(marks=marks)
+        said = "\n".join(
+            f"[图{one.number}] {one.name}：{one.facts}" for one in pictures
+        )
+        return prompts.REPORT_DRAWING.format(pictures=said, where=where)
+
+    def usual_style(self, chat: str, settings: Settings) -> str:
+        """The look of a picture when nobody asks for a certain one."""
+        if not settings.rotate:
+            return settings.style
+        styles, last = list(STYLES), self.store.get_meta(f"report:{chat}")
+        return styles[(styles.index(last) + 1) % len(styles) if last in styles else 0]
+
+    async def _draw_files(self, chat: str, pictures: list[Picture]) -> str:
+        """Draw for a scheduled task, which sends its messages by itself."""
+        said = []
+        for picture in pictures:
+            try:
+                data = await self.draw(chat, picture)
+            except RuntimeError as error:
+                logger.warning(f"[{chat}] Could not draw a picture: {error}")
+                said.append(f"{picture.name}没画成，用嘴说：{picture.facts}")
+                continue
+            suffix = "png" if data.startswith(b"\x89PNG") else "jpg"
+            path = Path(get_astrbot_temp_path()) / f"{image_key(data)}.{suffix}"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            said.append(f"{path}\n{picture.name}：{picture.facts}")
+        return prompts.REPORT_PATHS.format(pictures="\n".join(said))
 
     @filter.llm_tool(name="recall_message")
     async def recall_message(self, event: AstrMessageEvent, number: int):

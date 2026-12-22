@@ -221,6 +221,34 @@ GATE_POKED = """新消息里有人戳了{bot}，就是逗一下或者叫一声�
 - 刚戳回去过，或者被连着戳：不理他。
 - 别的时候，戳回去就好：{{"reply": false, "poke": 那条的编号, "reason": "为什么，10 字以内"}}"""
 
+# Added to the reasons to speak while the bot can draw the numbers of a chat.
+GATE_REPORT = (
+    "- 有人好奇群里的数据：谁话最多、谁和谁玩得好、几点最热闹、大家都在聊什么。"
+    "{bot}能马上画成图给他看，point 就写「画图给他看」。"
+)
+
+# ---- pictures about the chat ----
+
+# What the tool answers: numbers for the model, and where the pictures go.
+REPORT_DRAWING = "正在画，画好了自动跟你的话一起发，不用再叫一次。\n{pictures}\n{where}"
+REPORT_ONE = (
+    "回复里写上 {marks}，图就插在那个位置，和你的话是同一条消息。"
+    "图上有的别照着报一遍，挑最好玩的一点，用你平时的口气说一句就够。"
+)
+REPORT_FEW = (
+    "回复里写上 {marks} 这样的记号，图就插在那个位置，整个是一条消息，不用 [分段]。"
+    "一句话配一张图，用你平时的口气说，图上有的别照着报一遍。"
+)
+REPORT_MANY = (
+    "图多，会收进一条合并转发，跟在你的话后面，不用写记号。"
+    "你用平时的口气说一两句就行，图上有的别照着报一遍。"
+)
+REPORT_PATHS = (
+    "画好了，还没发。用 send_message_to_user 发出去：你的话写成 plain，"
+    "图写成 image，path 照抄下面的，放在同一次里发。\n{pictures}"
+)
+REPORT_WORDS = "现在画不了图，用嘴说。数字是这些，挑要紧的说：\n{pictures}"
+
 # ---- describing pictures ----
 
 VISION_SYSTEM = (

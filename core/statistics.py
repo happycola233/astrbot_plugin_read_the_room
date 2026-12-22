@@ -6,6 +6,7 @@ the page opens quickly however much has been said over the months.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import statistics as numbers
@@ -19,7 +20,7 @@ from typing import Any
 from .people import clean_name
 from .render import local_time
 from .store import Store
-from .words import WordCounter
+from .words import IDLE_SECONDS, WordCounter
 
 # How many days each choice on the page covers; "all" grows.
 SPANS = {"today": 1, "yesterday": 1, "week": 7, "month": 30, "all": 0}
@@ -66,7 +67,8 @@ class Day:
     # Messages by (who, hour), and contacts by (who, whom, kind).
     hours: Counter[tuple[str, int]] = field(default_factory=Counter)
     contacts: Counter[tuple[str, str, str]] = field(default_factory=Counter)
-    faces: Counter[str] = field(default_factory=Counter)
+    # QQ faces by (who, name).
+    faces: Counter[tuple[str, str]] = field(default_factory=Counter)
     # Pictures by (who, key, whether QQ calls it a sticker).
     pictures: Counter[tuple[str, str, bool]] = field(default_factory=Counter)
     # The same by who, once it is known what each picture is.
@@ -125,7 +127,7 @@ def sum_up(rows: Iterable[Any], authors: dict[str, str]) -> Day:
                 key = str(part.get("key") or "")
                 day.pictures[who, key, bool(part.get("sticker"))] += 1
             elif part.get("t") == "face":
-                day.faces[part.get("name") or ""] += 1
+                day.faces[who, part.get("name") or ""] += 1
             elif part.get("t") == "at":
                 whom = BOT if part.get("self") else str(part.get("uid") or "")
                 if whom not in ("all", who) and (whom or part.get("self")):
@@ -157,8 +159,23 @@ def sum_up(rows: Iterable[Any], authors: dict[str, str]) -> Day:
     return day
 
 
+@dataclass(slots=True)
+class Period:
+    """Some days of a chat with everything that was counted about them."""
+
+    dates: list[datetime]
+    days: list[Day]
+    whole: Day
+    # What everybody is called, by QQ number.
+    names: dict[str, str]
+    # The stickers members like best.
+    stickers: list[dict[str, Any]]
+    # In how many messages each word occurs, by who typed it.
+    words: dict[str, Counter[str]]
+
+
 class Statistics:
-    """Answers what the page asks about a chat.
+    """Answers what the page and the pictures ask about a chat.
 
     Args:
         store: The database.
@@ -170,7 +187,7 @@ class Statistics:
         self.lock = threading.Lock()
         # By chat and day: what the day looked like when it was counted.
         self._days: dict[tuple[str, str], tuple[Any, Day]] = {}
-        self._texts: dict[tuple[str, str], tuple[Any, Counter[str]]] = {}
+        self._texts: dict[tuple[str, str], tuple[Any, dict[str, Counter[str]]]] = {}
 
     # ---- days ----
 
@@ -201,25 +218,23 @@ class Statistics:
         self._days[key] = (stamp, day)
         return day
 
-    def _day_words(self, chat: str, start: datetime) -> Counter[str]:
+    def _day_words(self, chat: str, start: datetime) -> dict[str, Counter[str]]:
+        """In how many messages each word occurs, by who typed it."""
         since, until = start.timestamp(), next_day(start).timestamp()
         stamp = self.store.day_stamp(chat, since, until)
         if not stamp[0]:
-            return Counter()
+            return {}
         key = (chat, f"{start:%Y-%m-%d}")
         kept = self._texts.get(key)
         if kept is not None and kept[0] == stamp:
             return kept[1]
-        texts = (
-            " ".join(
-                part["text"]
-                for part in json.loads(row["parts"])
-                if part.get("t") == "text"
-            )
-            for row in self.store.day_rows(chat, since, until)
-            if not row["is_self"]
-        )
-        found = self.words.count(texts)
+        texts: dict[str, list[str]] = {}
+        for row in self.store.day_rows(chat, since, until):
+            if not row["is_self"]:
+                parts = json.loads(row["parts"])
+                said = " ".join(p["text"] for p in parts if p.get("t") == "text")
+                texts.setdefault(row["uid"], []).append(said)
+        found = {uid: self.words.count(said) for uid, said in texts.items()}
         self._texts[key] = (stamp, found)
         return found
 
@@ -261,10 +276,7 @@ class Statistics:
         days = [self._day(chat, date, now) for date in dates]
         whole = add_up(days)
         stickers = self._sort_pictures(whole)
-        names = {
-            member["uid"]: member["call"] or clean_name(member["name"])
-            for member in self.store.members(chat)
-        }
+        names = self._names(chat)
         # One day says nothing about the rhythm of a week.
         rhythm = [
             (date, day) for date, day in zip(dates, days, strict=True) if day.messages
@@ -288,11 +300,7 @@ class Statistics:
             "people": people(whole, names),
             "bonds": bonds(whole),
             "titles": titles(days, whole),
-            "faces": [
-                {"name": name, "count": count}
-                for name, count in whole.faces.most_common()
-                if name
-            ][:MAX_FACES],
+            "faces": faces(whole),
             "stickers": stickers,
             "moments": moments(dates, days),
             "bot": self._bot(chat, since, until, names),
@@ -320,8 +328,54 @@ class Statistics:
         with self.lock:
             counts: Counter[str] = Counter()
             for date in self._dates(chat, span, now)[-WORD_DAYS:]:
-                counts.update(self._day_words(chat, date))
+                for found in self._day_words(chat, date).values():
+                    counts.update(found)
             return self.words.telling(counts, MAX_WORDS, without) if counts else []
+
+    def period(self, chat: str, first: datetime, last: datetime, now: float) -> Period:
+        """Count some days in every way the pictures need.
+
+        Args:
+            chat: Chat ID.
+            first: Midnight of the first day.
+            last: Midnight of the last day.
+            now: Current time.
+
+        Returns:
+            The days one by one and together, with names and words.
+        """
+        dates = [first]
+        while dates[-1] < last:
+            dates.append(next_day(dates[-1]))
+        with self.lock:
+            days = [self._day(chat, date, now) for date in dates]
+            whole = add_up(days)
+            stickers = self._sort_pictures(whole)
+            words: dict[str, Counter[str]] = {}
+            for date in dates[-WORD_DAYS:]:
+                for uid, found in self._day_words(chat, date).items():
+                    words.setdefault(uid, Counter()).update(found)
+            return Period(dates, days, whole, self._names(chat), stickers, words)
+
+    def rest_later(self) -> None:
+        """Free the dictionary once nobody needed it for a while.
+
+        To be called in the event loop after something that needed words.
+        """
+        asyncio.get_running_loop().call_later(IDLE_SECONDS + 1, self.words.rest)
+
+    def telling(
+        self, counts: Counter[str], limit: int, without: Iterable[str]
+    ) -> list[dict[str, Any]]:
+        """The words that stand out among counted ones; see ``WordCounter``."""
+        with self.lock:
+            return self.words.telling(counts, limit, without) if counts else []
+
+    def _names(self, chat: str) -> dict[str, str]:
+        return {
+            member["uid"]: member["call"] or clean_name(member["name"])
+            for member in self.store.members(chat)
+        }
 
     def _sort_pictures(self, whole: Day) -> list[dict[str, Any]]:
         """Tell stickers from photos, and find the stickers members like best."""
@@ -529,7 +583,16 @@ def people(whole: Day, names: dict[str, str]) -> list[dict[str, Any]]:
     ]
 
 
-def bonds(whole: Day) -> list[dict[str, Any]]:
+def faces(whole: Day, limit: int = MAX_FACES) -> list[dict[str, Any]]:
+    """The QQ faces members use most."""
+    used: Counter[str] = Counter()
+    for (who, name), count in whole.faces.items():
+        if name and who != BOT:
+            used[name] += count
+    return [{"name": name, "count": n} for name, n in used.most_common(limit)]
+
+
+def bonds(whole: Day, limit: int | None = MAX_BONDS) -> list[dict[str, Any]]:
     """Who has to do with whom, the closest first."""
     pairs: dict[tuple[str, str], Counter[str]] = {}
     for (who, whom, kind), count in whole.contacts.items():
@@ -546,10 +609,10 @@ def bonds(whole: Day) -> list[dict[str, Any]]:
         }
         for pair, kinds in pairs.items()
     ]
-    return sorted(rows, key=lambda row: -row["weight"])[:MAX_BONDS]
+    return sorted(rows, key=lambda row: -row["weight"])[:limit]
 
 
-def titles(days: list[Day], whole: Day) -> list[dict[str, Any]]:
+def contenders(days: list[Day], whole: Day) -> dict[str, list[tuple[int, str]]]:
     """Who stands out for what, as far as there is enough to say so.
 
     Args:
@@ -557,7 +620,8 @@ def titles(days: list[Day], whole: Day) -> list[dict[str, Any]]:
         whole: All of them together.
 
     Returns:
-        For each title its key, whose it is and the number behind it.
+        By title the numbers of everybody and whose they are; the first one
+        holds the title.
     """
     talkers = {uid for uid, count in whole.messages.items() if count >= 10}
     wanted: Counter[str] = Counter()
@@ -589,15 +653,23 @@ def titles(days: list[Day], whole: Day) -> list[dict[str, Any]]:
         ("recalls", whole.recalls, 2),
         ("pokes", whole.pokes, 3),
     )
-    found = []
+    found = {}
     for key, counts, least in candidates:
-        best = max(
-            ((count, uid) for uid, count in counts.items() if uid != BOT),
-            default=(0, ""),
+        order = sorted(
+            ((count, uid) for uid, count in counts.items() if count and uid != BOT),
+            reverse=True,
         )
-        if best[0] >= least:
-            found.append({"key": key, "uid": best[1], "value": best[0]})
-    return found[:MAX_TITLES]
+        if order and order[0][0] >= least:
+            found[key] = order
+    return found
+
+
+def titles(days: list[Day], whole: Day) -> list[dict[str, Any]]:
+    """Each title with its key, whose it is and the number behind it."""
+    return [
+        {"key": key, "uid": order[0][1], "value": order[0][0]}
+        for key, order in contenders(days, whole).items()
+    ][:MAX_TITLES]
 
 
 def moments(dates: list[datetime], days: list[Day]) -> dict[str, Any]:

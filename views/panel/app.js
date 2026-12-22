@@ -1,5 +1,34 @@
+import {
+  $,
+  ago,
+  amount,
+  attempt,
+  avatar,
+  clock,
+  confirmDialog,
+  copy,
+  dayLabel,
+  dayName,
+  dialogActions,
+  empty,
+  esc,
+  groupAvatar,
+  highlight,
+  icon,
+  niceTop,
+  openDialog,
+  percent,
+  searchBox,
+  segmented,
+  skeleton,
+  spinner,
+  split,
+  toast,
+} from "./ui.js";
+import { withFaces } from "./faces.js";
+import { SPANS, board, peopleTable, personCard, watchGraph } from "./overview.js";
+
 const bridge = window.AstrBotPluginView;
-const $ = (id) => document.getElementById(id);
 const view = $("view");
 
 // Who spends tokens, in the fixed order of the chart colors.
@@ -17,6 +46,7 @@ const LOOP_STATES = {
 };
 const TOOLS = {
   read_web_page: "在读网页",
+  look_at_web_page: "在看网页的样子",
   search_chat: "在翻聊天记录",
   remember: "在记事情",
   qq_react: "在贴表情",
@@ -81,6 +111,11 @@ const state = {
   tab: "overview",
   chat: "",
   overview: null,
+  span: "week",
+  statistics: null,
+  // Null until the server has split the messages into words.
+  words: null,
+  usage: null,
   metric: "input",
   day: "",
   kind: "",
@@ -117,125 +152,11 @@ let ticket = 0;
 
 // ---- helpers ----
 
-function esc(value) {
-  return String(value ?? "").replace(
-    /[&<>"']/g,
-    (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch],
-  );
-}
-
-function highlight(text, query) {
-  const words = query.split(/\s+/).filter(Boolean);
-  if (!words.length) return esc(text);
-  const pattern = new RegExp(`(${words.map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "gi");
-  return String(text)
-    .split(pattern)
-    .map((piece, index) => (index % 2 ? `<mark>${esc(piece)}</mark>` : esc(piece)))
-    .join("");
-}
-
-const icon = (name) => `<svg class="ico"><use href="#i-${name}" /></svg>`;
-const pad = (number) => String(number).padStart(2, "0");
-
-function clock(seconds) {
-  const date = new Date(seconds * 1000);
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-function dayName(seconds) {
-  const date = new Date(seconds * 1000);
-  const midnight = new Date().setHours(0, 0, 0, 0);
-  const days = Math.round((midnight - new Date(date).setHours(0, 0, 0, 0)) / 86400000);
-  if (days === 0) return "今天";
-  if (days === 1) return "昨天";
-  const year = date.getFullYear() === new Date().getFullYear() ? "" : `${date.getFullYear()} 年 `;
-  return `${year}${date.getMonth() + 1} 月 ${date.getDate()} 日`;
-}
-
-// "2026-12-18" to "今天" or "12 月 18 日".
-const dayLabel = (key) => dayName(new Date(`${key}T12:00:00`).getTime() / 1000);
-
-function ago(seconds) {
-  if (!seconds) return "—";
-  const diff = Date.now() / 1000 - seconds;
-  if (diff < 60) return "刚刚";
-  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
-  return `${Math.floor(diff / 86400)} 天前`;
-}
-
-function amount(number) {
-  if (!number) return "0";
-  if (number < 10000) return number.toLocaleString("zh-CN");
-  return `${(number / 10000).toFixed(number < 1000000 ? 1 : 0)} 万`;
-}
-
 const seconds = (value) => `${Number(value).toFixed(1).replace(/\.0$/, "")} 秒`;
-
-let toastTimer = null;
-function toast(message, bad = false) {
-  const box = $("toast");
-  box.innerHTML = `${icon(bad ? "alert" : "check")}<span>${esc(message)}</span>`;
-  box.classList.toggle("bad", bad);
-  box.hidden = true;
-  void box.offsetWidth;
-  box.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (box.hidden = true), bad ? 6000 : 2800);
-}
-
-// Run something that talks to the server, with the button showing it.
-async function attempt(button, work) {
-  button?.classList.add("busy");
-  if (button) button.disabled = true;
-  try {
-    return await work();
-  } catch (error) {
-    toast(error?.message || String(error), true);
-    return undefined;
-  } finally {
-    button?.classList.remove("busy");
-    if (button) button.disabled = false;
-  }
-}
-
-async function copy(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    // The page runs in a frame that may not reach the clipboard directly.
-    const box = document.createElement("textarea");
-    box.value = text;
-    (document.querySelector("dialog[open]") || document.body).append(box);
-    box.select();
-    const done = document.execCommand("copy");
-    box.remove();
-    if (!done) return toast("复制不了，请手动选中", true);
-  }
-  toast("已复制");
-}
-
 const currentChat = () => state.overview?.chats.find((chat) => chat.chat === state.chat) || null;
-const segmented = (name, options, value) =>
-  `<div class="segmented" role="group">${options
-    .map(
-      ([key, label]) =>
-        `<button type="button" data-do="${name}" data-value="${esc(key)}" aria-pressed="${key === value}">${esc(label)}</button>`,
-    )
-    .join("")}</div>`;
-const empty = (title, text) => `<div class="empty"><strong>${esc(title)}</strong><p>${esc(text)}</p></div>`;
 const botName = () => state.settings?.bot || "它";
-const searchBox = (id, value, placeholder) =>
-  `<label class="search">${icon("search")}<input id="${id}" type="search" value="${esc(value)}" placeholder="${placeholder}" aria-label="${placeholder}" /></label>`;
-const skeleton = (rows) => `<div class="card skeleton">${"<i></i>".repeat(rows)}</div>`;
-
-// The letter shows until the picture from QQ is there, or if it never comes.
-const avatar = (name, uid) =>
-  `<span class="avatar" aria-hidden="true">${esc([...name][0] || "?")}${
-    /^[1-9]\d{4,11}$/.test(uid)
-      ? `<img src="https://q1.qlogo.cn/g?b=qq&nk=${uid}&s=100" alt="" loading="lazy" referrerpolicy="no-referrer" />`
-      : ""
-  }</span>`;
+// Typed text with the QQ faces in it drawn.
+const rich = (text, query = "") => withFaces(text, (plain) => highlight(plain, query));
 
 // ---- small pictures ----
 
@@ -318,7 +239,7 @@ function forwardCard({ title, count, items }, no, query) {
     .map(({ name, text, forwards }) => {
       const said = text.replace(PICTURE, (label) => `${label.slice(0, label.startsWith("[表情包") ? 4 : 3)}]`).replace(/\s+/g, " ");
       const line = said + forwards.map(() => "[聊天记录]").join("");
-      return `<li>${highlight(name.replace(/\(你\)$/, "") || "群友", query)}: ${highlight(line, query)}</li>`;
+      return `<li>${highlight(name.replace(/\(你\)$/, "") || "群友", query)}: ${rich(line, query)}</li>`;
     })
     .join("");
   return `<button type="button" class="forward" data-do="forward" data-no="${no}">
@@ -374,7 +295,7 @@ function messageHtml(text, images = [], query = "") {
   return text
     .split(PICTURE)
     .map((piece, position) => {
-      if (position % 2 === 0) return highlight(piece, query);
+      if (position % 2 === 0) return rich(piece, query);
       const sticker = piece.startsWith("[表情包");
       const words = piece.slice(1, -1).replace(/^(表情包|图片)：?/, "") || "还没有说明";
       const image = images[index++];
@@ -388,52 +309,8 @@ function messageHtml(text, images = [], query = "") {
     .join("");
 }
 
-// ---- dialog ----
-
-let dialogDone = null;
-function openDialog({ title, body, foot = "", wide = false, onClose = null }) {
-  $("dialog-title").textContent = title;
-  $("dialog-body").innerHTML = body;
-  $("dialog-foot").innerHTML = foot;
-  $("dialog-foot").hidden = !foot;
-  $("dialog").classList.toggle("wide", wide);
-  dialogDone = onClose;
-  if (!$("dialog").open) $("dialog").showModal();
-}
-
-// The page runs in a sandboxed frame where confirm() is blocked.
-function confirmDialog(title, body, ok, tone = "primary") {
-  return new Promise((resolve) => {
-    openDialog({
-      title,
-      body: `<p>${esc(body)}</p>`,
-      foot: `<button class="btn" type="button" data-do="close-dialog">取消</button>
-        <button class="btn ${tone}" type="button" data-do="confirm">${esc(ok)}</button>`,
-      onClose: (value) => resolve(value === "ok"),
-    });
-  });
-}
-
-$("dialog").addEventListener("close", () => {
-  dialogDone?.($("dialog").returnValue);
-  dialogDone = null;
-  $("dialog").returnValue = "";
-});
-
-for (const dialog of [$("dialog"), $("drawer")]) {
-  // A press on the backdrop lands on the <dialog> element itself.
-  dialog.addEventListener("pointerdown", (event) => {
-    if (event.target !== dialog) return;
-    const box = dialog.getBoundingClientRect();
-    const inside =
-      event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom;
-    if (!inside) dialog.close();
-  });
-}
-
 // ---- lists that load more while scrolling ----
 
-const spinner = `<span class="spin" role="status" aria-label="正在加载"></span>`;
 const edge = (way) => `<div class="more" data-way="${way}">${spinner}</div>`;
 let edgeWatcher = null;
 
@@ -487,6 +364,8 @@ function renderHeader() {
   select.value = state.chat;
 
   const chat = currentChat();
+  const id = state.chat.split(":").pop();
+  $("chat-avatar").innerHTML = chat ? (chat.group ? groupAvatar : avatar)(chat.name || "群", id) : "";
   $("state").hidden = !chat;
   $("mute").hidden = !chat;
   $("forget").hidden = !chat;
@@ -547,134 +426,28 @@ function renderTabs() {
 
 async function loadOverview() {
   state.overview = await bridge.apiGet("overview");
-  const { chats, days } = state.overview;
+  const { chats } = state.overview;
   if (!chats.some((chat) => chat.chat === state.chat)) {
     state.chat = (chats.find((chat) => chat.group) || chats[0])?.chat || "";
   }
-  if (!days.includes(state.day)) state.day = days[days.length - 1];
   renderHeader();
 }
 
 // ---- overview ----
 
-function figures(chat) {
-  const today = chat.today;
-  const figure = (label, value, unit, kind = null, tone = "") => {
-    const body = `<span>${label}</span><strong class="${tone}">${value}${unit ? `<small>${unit}</small>` : ""}</strong>`;
-    return kind === null
-      ? `<div class="figure">${body}</div>`
-      : `<button type="button" class="figure" data-do="show-kind" data-value="${kind}">${body}</button>`;
-  };
-  return `<div class="figures">
-    ${figure("群友说了", amount(today.messages), "条")}
-    ${figure("叫到它，回了", today.called, "次", "called")}
-    ${figure("自己插话", today.joined, "次", "joined")}
-    ${figure("看了没开口", today.quiet, "次", "quiet")}
-    ${figure("一般等多久", today.wait === null ? "—" : Math.round(today.wait), today.wait === null ? "" : "秒")}
-    ${today.problems ? figure("出错", today.problems, "次", "problem", "bad") : ""}
-  </div>`;
+const spanQuery = () => ({ chat: state.chat, span: state.span });
+
+async function loadStatistics() {
+  state.statistics = state.chat ? await bridge.apiGet("statistics", spanQuery()) : null;
 }
 
-// Round up to a scale whose half is a whole number.
-function niceTop(value) {
-  const step = 10 ** Math.floor(Math.log10(Math.max(value, 1)));
-  return Math.max(4, [1, 2, 4, 6, 8, 10].map((factor) => factor * step).find((top) => top >= value));
-}
-
-function rhythm(chat) {
-  const top = niceTop(Math.max(...chat.hours.map((hour) => hour.messages)));
-  const columns = chat.hours
-    .map((hour, index) => {
-      const tip = [
-        `${hour.messages} 条消息`,
-        `${index} 点到 ${index + 1} 点`,
-        hour.called ? `叫到它回了 ${hour.called} 次` : "",
-        hour.joined ? `自己插话 ${hour.joined} 次` : "",
-      ].filter(Boolean);
-      const dots = ["called", "joined"].flatMap((kind) => Array(hour[kind]).fill(`<b class="${kind}"></b>`));
-      const more = dots.length > 7 ? `<em>+${dots.length - 6}</em>` : "";
-      return `<div class="hour" tabindex="0" data-tip="${esc(tip.join("\n"))}">
-        <div class="hour-bar"><i style="height:${((hour.messages / top) * 100).toFixed(1)}%"></i></div>
-        <div class="hour-dots">${dots.slice(0, more ? 6 : 7).join("")}${more}</div>
-        ${index % 6 === 0 ? `<span>${index} 点</span>` : ""}
-      </div>`;
-    })
-    .join("");
-  return `<div class="rhythm" aria-label="今天每小时的消息和回复">
-    <div class="scale"><span style="bottom:100%">${top}</span><span style="bottom:50%">${top / 2}</span></div>
-    <div class="hours">${columns}</div>
-  </div>
-  <div class="legend">
-    <span><i class="bar"></i>每小时的群消息</span>
-    <span><i class="dot called"></i>被叫到，回了一次</span>
-    <span><i class="dot joined"></i>自己插话一次</span>
-  </div>`;
-}
-
-function usageCard() {
-  const { usage, days } = state.overview;
-  const value = (day, purpose, metric = state.metric) => usage[day]?.[purpose]?.[metric] || 0;
-  const total = (day) => PURPOSES.reduce((sum, [key]) => sum + value(day, key), 0);
-  const top = Math.max(1, ...days.map(total));
-  const columns = days
-    .map((day) => {
-      const parts = PURPOSES.map(([key, label], index) => {
-        const share = (value(day, key) / top) * 92;
-        return share ? `<i class="s${index + 1}" style="height:${share.toFixed(2)}%" title="${label}"></i>` : "";
-      });
-      return `<button type="button" class="day" data-do="pick-day" data-value="${day}" aria-pressed="${day === state.day}"
-        data-tip="${esc(`${amount(total(day))}\n${dayLabel(day)}`)}">
-        <span class="stack">${parts.reverse().join("")}</span><span>${Number(day.slice(8))} 日</span>
-      </button>`;
-    })
-    .join("");
-  const rows = PURPOSES.map(([key, label], index) => {
-    const cached = value(state.day, key, "cached");
-    return `<tr><th><i class="swatch s${index + 1}"></i>${label}</th>
-      <td>${amount(value(state.day, key, "calls"))}</td>
-      <td>${amount(value(state.day, key, "input"))}${cached ? `<small>缓存 ${amount(cached)}</small>` : ""}</td>
-      <td>${amount(value(state.day, key, "output"))}</td></tr>`;
-  }).join("");
-  return `<section class="card usage">
-    <div class="card-head"><h2>用量</h2>${segmented(
-      "metric",
-      [
-        ["input", "输入"],
-        ["output", "输出"],
-        ["calls", "次数"],
-      ],
-      state.metric,
-    )}</div>
-    <div class="days">${columns}</div>
-    <table>
-      <thead><tr><th>${dayLabel(state.day)}</th><td>次数</td><td>输入 token</td><td>输出 token</td></tr></thead>
-      <tbody>${rows}</tbody>
-    </table>
-    <p class="fine">回复中途用了工具时，只算最后一轮请求。</p>
-  </section>`;
-}
-
-function setupCard(chat) {
-  const { models, companions } = state.overview;
-  const rows = [...(chat ? [{ for: "回复", ...chat.model, shared: false }] : []), ...models]
-    .map((row) => {
-      const notes = [row.effort ? `思考强度 ${row.effort}` : "", row.tools ? "能联网" : "", row.shared ? "没单独选，跟着默认模型走" : ""];
-      return `<li><span>${row.for}</span><strong>${esc(row.id || "没有可用的模型")}</strong>
-        <em>${esc(notes.filter(Boolean).join("，"))}</em></li>`;
-    })
-    .join("");
-  const friends = companions
-    .map(
-      (item) => `<li class="${item.active ? "on" : ""}"><i></i><span><strong>${esc(item.name)}</strong>
-        <small>${esc(item.what)}${item.active ? "" : "（没装或没开）"}</small></span></li>`,
-    )
-    .join("");
-  return `<section class="card setup">
-    <div class="card-head"><h2>模型</h2><button class="btn subtle small" type="button" data-do="go" data-value="settings">去设置</button></div>
-    <ul class="models">${rows}</ul>
-    <div class="card-head"><h2>配合的插件</h2></div>
-    <ul class="friends">${friends}</ul>
-  </section>`;
+// Apart from the rest: the first time the server needs seconds for it.
+async function loadWords() {
+  const asked = JSON.stringify(spanQuery());
+  const { words } = await bridge.apiGet("words", spanQuery());
+  if (asked !== JSON.stringify(spanQuery())) return;
+  state.words = words;
+  if (state.tab === "overview" && view.querySelector(".board")) renderOverview();
 }
 
 const problemsHtml = () =>
@@ -684,21 +457,160 @@ const problemsHtml = () =>
         .join("")}</ul></section>`
     : "";
 
+function spanText({ from, to, days, spoken }) {
+  if (days === 1) return `${dayName(from)}${dayName(from) === "今天" ? "到现在" : "一整天"}`;
+  return `${dayName(from)}到${dayName(to)}${spoken < days ? `，${days} 天里有 ${spoken} 天有记录` : `，一共 ${days} 天`}`;
+}
+
+// Only cards that say something new are drawn again.
+const painted = new Map();
+function paint(name, html) {
+  if (painted.get(name) === html) return;
+  painted.set(name, html);
+  view.querySelector(`[data-card="${name}"]`).innerHTML = html;
+}
+
 function renderOverview() {
   const chat = currentChat();
   if (!chat) {
-    view.innerHTML = `${problemsHtml()}${empty("还没有聊天记录", "群里有人说话后，这里就会有内容。")}<div class="columns">${usageCard()}${setupCard(null)}</div>`;
+    view.innerHTML = `${problemsHtml()}<section class="card">${empty("还没有聊天记录", "群里有人说话后，这里就会有内容。", "chat")}</section>`;
     return;
   }
-  const latest = state.decisions.filter((item) => item.state === "sent").slice(0, 5);
-  view.innerHTML = `${problemsHtml()}
-    <section class="card today">${figures(chat)}${rhythm(chat)}</section>
-    <section class="card">
-      <div class="card-head"><h2>刚说过的</h2>
-        <button class="btn subtle small" type="button" data-do="go" data-value="decisions">全部决策${icon("right")}</button></div>
-      ${latest.length ? `<div class="feed">${latest.map(decisionRow).join("")}</div>` : empty("今天还没开过口", "它每次说话，这里都会写明为什么。")}
-    </section>
-    <div class="columns">${usageCard()}${setupCard(chat)}</div>`;
+  const latest = state.decisions.filter((item) => item.state === "sent").slice(0, 4);
+  const { tiles, cards } = board(state.statistics, state.words, {
+    chat: state.chat,
+    group: chat.group,
+    bot: { name: botName(), uid: chat.bot },
+    latest: latest.map(decisionRow).join(""),
+    thumb: (key) => `<i class="thumb" ${preview(key)}>${previewImage(key)}</i>`,
+  });
+  const layout = cards.map(([name, width]) => `${name}:${width}`).join();
+  if (view.querySelector(".board")?.dataset.layout !== layout) {
+    painted.clear();
+    view.innerHTML = `<div data-card="problems"></div>
+      <div class="span-bar"><p data-card="span"></p>${segmented("span", SPANS, state.span, "统计哪段时间")}</div>
+      <div class="tiles" data-card="tiles" style="--tiles:${chat.group ? 6 : 4}"></div>
+      <div class="board" data-layout="${layout}">${cards
+        .map(([name, width]) => `<section class="card w${width} ${name}-card" data-card="${name}"></section>`)
+        .join("")}</div>`;
+  }
+  paint("problems", problemsHtml());
+  paint("span", spanText(state.statistics.span));
+  paint("tiles", tiles);
+  for (const [name, , html] of cards) paint(name, html);
+  for (const button of view.querySelectorAll('[data-do="span"]')) {
+    button.setAttribute("aria-pressed", button.dataset.value === state.span);
+  }
+  watchPreviews(document);
+}
+
+function openPerson(uid) {
+  const chat = currentChat();
+  const bot = { name: botName(), uid: chat.bot };
+  const body = personCard(state.statistics, uid, bot);
+  if (!body) return toast("这段时间他没说过话");
+  const buttons = uid
+    ? `<button class="btn subtle" type="button" data-do="known" data-uid="${esc(uid)}">称呼和记忆</button>`
+    : "";
+  openDialog({
+    title: SPANS.find(([key]) => key === state.span)[1],
+    body: `<div class="person-card">${body}</div>`,
+    foot: `${buttons}<button class="btn primary" type="button" data-do="said-by" data-uid="${esc(uid)}">看说过的话</button>`,
+  });
+  $("dialog-body").scrollTop = 0;
+}
+
+// ---- usage ----
+
+async function loadUsage() {
+  const [usage] = await Promise.all([bridge.apiGet("usage"), loadOverview()]);
+  state.usage = usage;
+  if (!usage.days.includes(state.day)) state.day = usage.days[usage.days.length - 1];
+}
+
+function usageCard() {
+  const { usage, days } = state.usage;
+  const value = (day, purpose, metric = state.metric) => usage[day]?.[purpose]?.[metric] || 0;
+  const total = (day) => PURPOSES.reduce((sum, [key]) => sum + value(day, key), 0);
+  const top = niceTop(Math.max(...days.map(total)));
+  const unit = state.metric === "calls" ? "次" : "token";
+  const columns = days
+    .map((day, index) => {
+      const parts = PURPOSES.map(([key], at) => {
+        const share = (value(day, key) / top) * 100;
+        return share ? `<i class="s${at + 1}" style="height:${share.toFixed(2)}%"></i>` : "";
+      });
+      const label = (days.length - 1 - index) % 5 ? "" : `<span>${Number(day.slice(5, 7))}/${Number(day.slice(8))}</span>`;
+      return `<button type="button" class="bar" data-do="pick-day" data-value="${day}" aria-pressed="${day === state.day}"
+        data-tip="${esc(`${amount(total(day))} ${unit}\n${dayLabel(day)}`)}"><b>${parts.reverse().join("")}</b>${label}</button>`;
+    })
+    .join("");
+  const rows = PURPOSES.map(([key, label], index) => {
+    const cached = value(state.day, key, "cached");
+    return `<tr><th><i class="swatch s${index + 1}"></i>${label}</th>
+      <td>${amount(value(state.day, key, "calls"))}</td>
+      <td>${amount(value(state.day, key, "input"))}</td><td>${amount(cached)}</td>
+      <td>${amount(value(state.day, key, "output"))}</td></tr>`;
+  }).join("");
+  const metrics = [
+    ["input", "输入"],
+    ["output", "输出"],
+    ["calls", "次数"],
+  ];
+  const legend = PURPOSES.map(([, label], index) => `<span><i class="s${index + 1}"></i>${label}</span>`).join("");
+  return `<section class="card w8">
+    <div class="card-head"><h2>每天用了多少</h2>${segmented("metric", metrics, state.metric, "看哪个数")}</div>
+    <div class="plot">
+      <div class="scale" aria-hidden="true"><span>${amount(top)}</span><span>${amount(top / 2)}</span><span>0</span></div>
+      <div class="bars" style="grid-template-columns:repeat(${days.length},minmax(0,1fr))">${columns}</div>
+    </div>
+    <div class="legend under-plot">${legend}</div>
+    <div class="table-box"><table class="numbers">
+      <thead><tr><th>${dayLabel(state.day)}</th><td>次数</td><td>输入</td><td>其中缓存</td><td>输出</td></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+    <p class="fine foot">单位是 token。点柱子看那一天。回复中途用了工具时，只算最后一轮请求。</p>
+  </section>`;
+}
+
+function usageTiles() {
+  const { usage, days } = state.usage;
+  const sum = (count, metric, purposes = PURPOSES) =>
+    days.slice(-count).reduce((all, day) => all + purposes.reduce((part, [key]) => part + (usage[day]?.[key]?.[metric] || 0), 0), 0);
+  const tile = (symbol, label, [value, small], unit, note) =>
+    `<section class="tile">${icon(symbol)}<h3>${label}</h3><strong>${value}<small>${small} ${unit}</small></strong><p>${note}</p></section>`;
+  const span = (label, count, symbol) => {
+    const input = sum(count, "input");
+    const cached = input ? `，${percent(sum(count, "cached") / input)} 走了缓存` : "";
+    return tile(symbol, label, split(input + sum(count, "output")), "token", `调用 ${amount(sum(count, "calls"))} 次${cached}`);
+  };
+  const reply = [PURPOSES[1]];
+  const replies = sum(7, "calls", reply);
+  const each = replies ? Math.round((sum(7, "input", reply) + sum(7, "output", reply)) / replies) : 0;
+  return `<div class="tiles" style="--tiles:4">${span("今天", 1, "sunrise")}${span("近 7 天", 7, "coins")}${span("近 30 天", 30, "chart")}${tile("reply", "平均写一条回复", split(each), "token", "近 7 天")}</div>`;
+}
+
+function setupCard(chat) {
+  const { models, companions } = state.overview;
+  const rows = [...(chat ? [{ for: "回复", ...chat.model, shared: false }] : []), ...models]
+    .map((row) => {
+      const notes = [row.effort ? `思考强度 ${row.effort}` : "", row.tools ? "能联网" : "", row.shared ? "没单独选，跟着默认模型走" : ""];
+      return `<li><span>${row.for}</span><div><strong>${esc(row.id || "没有可用的模型")}</strong><small>${esc(notes.filter(Boolean).join("，"))}</small></div></li>`;
+    })
+    .join("");
+  const friends = companions
+    .map(
+      (item) => `<li class="${item.active ? "on" : ""}"><i></i><div><strong>${esc(item.name)}</strong><small>${esc(item.what)}${item.active ? "" : "（没装或没开）"}</small></div></li>`,
+    )
+    .join("");
+  return `<div class="w4 stacked"><section class="card setup">
+      <div class="card-head"><h2>用的模型</h2><button class="btn subtle small" type="button" data-do="go" data-value="settings">去设置${icon("right")}</button></div>
+      <ul class="models">${rows}</ul></section>
+    <section class="card setup"><div class="card-head"><h2>配合的插件</h2></div><ul class="companions">${friends}</ul></section></div>`;
+}
+
+function renderUsage() {
+  view.innerHTML = `${usageTiles()}<div class="board">${usageCard()}${setupCard(currentChat())}</div>`;
 }
 
 // ---- decisions ----
@@ -1072,7 +984,7 @@ function renderMemory() {
         .join("");
       const nickname = member.nickname === member.label ? "" : `<span>昵称 ${highlight(member.nickname, state.memoryQuery)}</span>`;
       const aliases = member.aliases.length ? `<span>也叫 ${member.aliases.map(aliasHtml).join("、")}</span>` : "";
-      return `<article class="person">
+      return `<article class="card person">
         ${avatar(member.label, member.uid)}
         <div><h3>${highlight(member.label, state.memoryQuery)}${member.owner ? '<span class="badge">群主</span>' : ""}<small>${esc(member.uid)}</small></h3>
           ${nickname || aliases ? `<p class="names">${nickname}${aliases}</p>` : ""}
@@ -1083,13 +995,13 @@ function renderMemory() {
     })
     .join("");
   const rest = others.length
-    ? `<div class="rest"><h3>还不了解的人，点开可以设称呼</h3><div>${others
+    ? `<section class="card rest"><h3>还不了解的人，点开可以设称呼</h3><div>${others
         .slice(0, 60)
         .map(
           (member) =>
             `<button type="button" class="chip" data-do="edit-member" data-uid="${esc(member.uid)}">${esc(member.label)}</button>`,
         )
-        .join("")}</div></div>`
+        .join("")}</div></section>`
     : "";
   const days = diary
     .map(
@@ -1110,10 +1022,10 @@ function renderMemory() {
             }</button>`
           : ""
       }
-      <button class="btn" type="button" data-do="learn" ${learning || !waiting ? "disabled" : ""}>${icon("refresh")}<span>现在整理</span></button>
+      <button class="btn tonal" type="button" data-do="learn" ${learning || !waiting ? "disabled" : ""}>${icon("refresh")}<span>现在整理</span></button>
     </div>
-    <div class="columns memory">
-      <section class="card people">${cards || empty(state.memoryQuery ? "没有找到" : "还没记住什么", state.memoryQuery ? "换个词试试。" : "消息攒够后会自动整理，也可以点「现在整理」。")}${rest}</section>
+    <div class="memory">
+      <div><div class="people">${cards}</div>${cards ? "" : `<section class="card">${empty(state.memoryQuery ? "没有找到" : "还没记住什么", state.memoryQuery ? "换个词试试。" : "消息攒够后会自动整理，也可以点「现在整理」。", "users")}</section>`}${rest}</div>
       <section class="card diary"><div class="card-head"><h2>群日记</h2></div>${days || empty("还没有日记", "整理记忆时会顺手记下当天发生了什么。")}</section>
     </div>`;
 }
@@ -1138,7 +1050,7 @@ function editMember(uid) {
         <small>群里有人这么叫时，它知道说的是谁。听来的叫法不对就去掉，以后不会再学。</small></div>
       <div class="field"><span>记住的事</span><ul class="facts" id="facts">${member.facts.map(factRow).join("")}</ul>
         <button class="btn small" type="button" data-do="add-fact">${icon("plus")}<span>加一条</span></button></div></div>`,
-    foot: `<button class="btn" type="button" data-do="close-dialog">取消</button>
+    foot: `<button class="btn subtle" type="button" data-do="close-dialog">取消</button>
       <button class="btn primary" type="button" data-do="save-member" data-uid="${esc(uid)}">保存</button>`,
   });
 }
@@ -1148,7 +1060,7 @@ function editDiary(day) {
   openDialog({
     title: `${dayLabel(day)}的日记`,
     body: `<textarea id="diary-text" rows="7" maxlength="3000" aria-label="日记">${esc(entry.text)}</textarea><p class="fine">清空再保存，就是删掉这一天。</p>`,
-    foot: `<button class="btn" type="button" data-do="close-dialog">取消</button>
+    foot: `<button class="btn subtle" type="button" data-do="close-dialog">取消</button>
       <button class="btn primary" type="button" data-do="save-diary" data-day="${day}">保存</button>`,
   });
 }
@@ -1232,7 +1144,7 @@ async function openPicture(key, onClose = null) {
         ${row.error ? `<p class="error">上次没看成：${esc(row.error)}</p>` : ""}
       </div></div>`,
     foot: `<button class="btn left" type="button" data-do="look-again" data-key="${esc(key)}" ${row.picture ? "" : "disabled"}>${icon("eye")}<span>重新看一遍</span></button>
-      <button class="btn" type="button" data-do="close-dialog">取消</button>
+      <button class="btn subtle" type="button" data-do="close-dialog">取消</button>
       <button class="btn primary" type="button" data-do="save-picture" data-key="${esc(key)}">保存</button>`,
   });
 }
@@ -1327,7 +1239,7 @@ function renderSettings() {
   const groups = Object.entries(state.settings.schema).filter(([group]) => group !== "prompts");
   const sections = groups
     .map(
-      ([group, spec]) => `<section class="card" id="set-${group}">
+      ([group, spec]) => `<section class="card outlined" id="set-${group}">
         <div class="card-head"><h2>${esc(spec.description)}</h2></div>
         ${spec.hint ? `<p class="lead">${esc(spec.hint)}</p>` : ""}
         ${Object.entries(spec.items)
@@ -1413,8 +1325,8 @@ function promptRow(name) {
 function renderPrompts() {
   const open = new Set([...view.querySelectorAll(".prompt[open]")].map((row) => row.dataset.prompt));
   view.innerHTML = PROMPTS.map(
-    ([kind, title, note, parts]) => `<section class="card prompts">
-      <div class="card-head"><h2>${title}</h2><button class="btn small" type="button" data-do="preview" data-value="${kind}">${icon("eye")}<span>看拼好的全文</span></button></div>
+    ([kind, title, note, parts]) => `<section class="card outlined prompts">
+      <div class="card-head"><h2>${title}</h2><button class="btn tonal small" type="button" data-do="preview" data-value="${kind}">${icon("eye")}<span>看拼好的全文</span></button></div>
       <p class="lead">${note}</p>${parts.map(promptRow).join("")}</section>`,
   ).join("");
   for (const row of view.querySelectorAll(".prompt")) if (open.has(row.dataset.prompt)) row.open = true;
@@ -1437,7 +1349,16 @@ function setPrompt(key, text, field = null) {
 // ---- tabs ----
 
 const TABS = {
-  overview: { load: () => Promise.all([loadOverview(), loadDecisions()]), render: renderOverview, rows: 8 },
+  overview: {
+    load: async () => {
+      await loadOverview();
+      await Promise.all([loadDecisions(), loadStatistics()]);
+      loadWords().catch(() => {});
+    },
+    render: renderOverview,
+    rows: 10,
+  },
+  usage: { load: loadUsage, render: renderUsage, rows: 10 },
   decisions: { load: () => loadDecisions(), render: renderDecisions, more: moreDecisions, rows: 12 },
   chat: { load: () => loadChat(), render: () => renderChat(), more: moreChat, rows: 12 },
   memory: { load: () => loadMemory(), render: renderMemory, rows: 8 },
@@ -1476,6 +1397,33 @@ const actions = {
     if (button.dataset.value === "decisions") state.kind = "";
     return show(button.dataset.value);
   },
+  span: async (button) => {
+    state.span = button.dataset.value;
+    state.words = null;
+    await show();
+  },
+  "all-decisions": () => actions.go({ dataset: { value: "decisions" } }),
+  "all-people": () => {
+    openDialog({ title: "谁最能说", body: peopleTable(state.statistics, { name: botName(), uid: currentChat().bot }), wide: true });
+  },
+  person: (button) => openPerson(button.dataset.uid),
+  "said-by": (button) => {
+    $("dialog").close();
+    const { uid } = button.dataset;
+    state.range = null;
+    state.filter = { q: "", uid, kind: uid ? "" : "self", day: "" };
+    return show("chat", { fresh: true });
+  },
+  known: (button) => {
+    $("dialog").close();
+    state.memoryQuery = button.dataset.uid;
+    return show("memory", { fresh: true });
+  },
+  word: (button) => {
+    state.range = null;
+    state.filter = { q: button.dataset.value, uid: "", kind: "", day: "" };
+    return show("chat", { fresh: true });
+  },
   "show-kind": (button) => {
     state.kind = button.dataset.value;
     return show("decisions");
@@ -1494,11 +1442,11 @@ const actions = {
     }),
   metric: (button) => {
     state.metric = button.dataset.value;
-    renderOverview();
+    renderUsage();
   },
   "pick-day": (button) => {
     state.day = button.dataset.value;
-    renderOverview();
+    renderUsage();
   },
   kind: (button) => {
     state.kind = button.dataset.value;
@@ -1512,8 +1460,7 @@ const actions = {
     if (next) return attempt(null, () => openDecision(next.id));
   },
   "close-drawer": () => $("drawer").close(),
-  "close-dialog": () => $("dialog").close(),
-  confirm: () => $("dialog").close("ok"),
+  ...dialogActions,
   copy: (button) => copy(button.nextElementSibling.textContent),
   "to-end": () => {
     const log = $("log");
@@ -1719,6 +1666,7 @@ document.addEventListener("keydown", (event) => {
 $("chat").addEventListener("change", (event) => {
   state.chat = event.target.value;
   Object.assign(state.filter, { uid: "", day: "" });
+  state.words = null;
   renderHeader();
   void show(state.tab, { fresh: !["settings", "prompts"].includes(state.tab) });
 });
@@ -1826,52 +1774,10 @@ document.addEventListener("focusout", (event) => {
   if (input && input.value.trim()) addTag(input);
 });
 
-// ---- tooltip ----
-
-function placeTip(target) {
-  const lines = target.dataset.tip.split("\n");
-  const tip = $("tip");
-  tip.replaceChildren(
-    ...lines.map((line, index) => {
-      const row = document.createElement(index ? "span" : "strong");
-      row.textContent = line;
-      return row;
-    }),
-  );
-  tip.hidden = false;
-  const box = target.getBoundingClientRect();
-  const left = Math.min(Math.max(8, box.left + box.width / 2 - tip.offsetWidth / 2), innerWidth - tip.offsetWidth - 8);
-  const above = box.top - tip.offsetHeight - 8;
-  tip.style.left = `${left}px`;
-  tip.style.top = `${above > 8 ? above : box.bottom + 8}px`;
-}
-
-for (const type of ["pointerover", "focusin"]) {
-  document.addEventListener(type, (event) => {
-    const target = event.target.closest?.("[data-tip]");
-    if (target) placeTip(target);
-    else $("tip").hidden = true;
-  });
-}
-document.addEventListener(
-  "scroll",
-  () => {
-    $("tip").hidden = true;
-    markSection();
-  },
-  true,
-);
+document.addEventListener("scroll", markSection, true);
+watchGraph(view);
 
 // ---- live ----
-
-// The letter below takes over when QQ has no picture for someone.
-document.addEventListener(
-  "error",
-  (event) => {
-    if (event.target.matches?.(".avatar img, .poke img")) event.target.remove();
-  },
-  true,
-);
 
 // Load what changed, unless that would disturb someone who is doing something.
 let catching = false;
@@ -1884,15 +1790,19 @@ async function catchUp() {
   try {
     await loadOverview();
     if (!current()) return;
+    if (state.tab === "overview") {
+      await Promise.all([loadDecisions(true), loadStatistics()]);
+      if (current()) renderOverview();
+      return;
+    }
     if (state.tab === "chat") {
       if (!filtered()) await refreshChat(current);
       return;
     }
-    if (!["overview", "decisions"].includes(state.tab) || view.contains(document.activeElement)) return;
+    if (state.tab !== "decisions" || view.contains(document.activeElement)) return;
     const before = JSON.stringify(state.decisions);
     await loadDecisions(true);
     if (!current()) return;
-    if (state.tab === "overview") return void renderOverview();
     if (JSON.stringify(state.decisions) === before) return;
     const height = document.documentElement.scrollHeight;
     renderDecisions();

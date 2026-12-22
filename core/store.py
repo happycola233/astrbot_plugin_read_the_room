@@ -516,6 +516,70 @@ class Store:
             )
         ]
 
+    # ---- numbers about a chat ----
+
+    def day_rows(self, chat: str, since: float, until: float) -> list[sqlite3.Row]:
+        """Everything said in a span of time, oldest first.
+
+        Without the people on the ignore list, who are mostly other bots.
+        """
+        return self._rows(
+            "SELECT no, mid, uid, ts, is_self, parts, reply_to, recalled, recalled_by"
+            " FROM messages WHERE chat=? AND ts>=? AND ts<? AND hidden=0"
+            " ORDER BY ts, id",
+            (chat, since, until),
+        )
+
+    def day_stamp(self, chat: str, since: float, until: float) -> tuple[int, int]:
+        """How many messages there are, and the newest; changes with every new one."""
+        row = self._rows(
+            "SELECT COUNT(*), MAX(id) FROM messages WHERE chat=? AND ts>=? AND ts<?",
+            (chat, since, until),
+        )[0]
+        return row[0], row[1] or 0
+
+    def oldest(self, chat: str) -> float:
+        """When the first message of a chat was sent, 0 without any."""
+        row = self._rows("SELECT MIN(ts) FROM messages WHERE chat=?", (chat,))[0]
+        return row[0] or 0.0
+
+    def count_between(self, chat: str, since: float, until: float) -> int:
+        """How many messages the members sent; pokes are none."""
+        return self._rows(
+            "SELECT COUNT(*) FROM messages WHERE chat=? AND ts>=? AND ts<?"
+            ' AND is_self=0 AND hidden=0 AND parts NOT LIKE \'%"t": "poke"%\''
+            " AND parts NOT LIKE '%（戳了戳你）%'",
+            (chat, since, until),
+        )[0][0]
+
+    def authors(self, chat: str, mids: Iterable[str]) -> dict[str, str]:
+        """Who wrote messages, by platform ID; the bot is an empty string."""
+        found = {}
+        wanted = sorted(mids)
+        for start in range(0, len(wanted), 500):
+            part = wanted[start : start + 500]
+            for row in self._rows(
+                "SELECT mid, uid, is_self FROM messages WHERE chat=?"
+                f" AND mid IN ({','.join('?' * len(part))})",
+                (chat, *part),
+            ):
+                found[row["mid"]] = "" if row["is_self"] else row["uid"]
+        return found
+
+    def pictures(self, keys: Iterable[str]) -> dict[str, sqlite3.Row]:
+        """What is known about some pictures: whether sticker, and what it shows."""
+        found = {}
+        wanted = sorted(keys)
+        for start in range(0, len(wanted), 500):
+            part = wanted[start : start + 500]
+            for row in self._rows(
+                "SELECT key, sticker, caption FROM images"
+                f" WHERE key IN ({','.join('?' * len(part))})",
+                part,
+            ):
+                found[row["key"]] = row
+        return found
+
     # ---- images ----
 
     def see_image(
@@ -761,60 +825,19 @@ class Store:
             (chat, since, source),
         )[0][0]
 
-    def day_stats(self, chat: str, since: float) -> dict[str, Any]:
-        """Counters for the overview page."""
-        rows = self._rows(
-            "SELECT source, reply, state, stats FROM decisions WHERE chat=? AND ts>=?",
-            (chat, since),
+    def decisions_between(
+        self, chat: str, since: float, until: float
+    ) -> list[sqlite3.Row]:
+        """What became of the decisions in a span of time."""
+        return self._rows(
+            "SELECT ts, source, state, targets, stats FROM decisions"
+            " WHERE chat=? AND ts>=? AND ts<? ORDER BY id",
+            (chat, since, until),
         )
-        result: dict[str, Any] = {
-            "messages": self._rows(
-                "SELECT COUNT(*) FROM messages WHERE chat=? AND ts>=? AND is_self=0",
-                (chat, since),
-            )[0][0],
-            "called": 0,
-            "joined": 0,
-            "quiet": 0,
-            "problems": 0,
-            "waits": [],
-        }
-        for row in rows:
-            stats = json.loads(row["stats"])
-            if row["state"] == "sent":
-                result["called" if row["source"] == "called" else "joined"] += 1
-                if stats.get("wait"):
-                    result["waits"].append(stats["wait"])
-            elif row["state"] in ("error", "timeout"):
-                result["problems"] += 1
-            elif row["state"] == "quiet":
-                result["quiet"] += 1
-        return result
 
-    def hours(self, chat: str, since: float) -> list[dict[str, int]]:
-        """What happened in each of the 24 hours after a timestamp.
-
-        Args:
-            chat: Chat ID.
-            since: Start of the day.
-
-        Returns:
-            Members' messages, answers to calls and own remarks by hour.
-        """
-        result = [{"messages": 0, "called": 0, "joined": 0} for _ in range(24)]
-        for row in self._rows(
-            "SELECT CAST((ts-?)/3600 AS INTEGER) AS hour, COUNT(*) AS count"
-            " FROM messages WHERE chat=? AND ts>=? AND ts<? AND is_self=0 GROUP BY hour",
-            (since, chat, since, since + 86400),
-        ):
-            result[row["hour"]]["messages"] = row["count"]
-        for row in self._rows(
-            "SELECT CAST((ts-?)/3600 AS INTEGER) AS hour, source='called' AS called,"
-            " COUNT(*) AS count FROM decisions WHERE chat=? AND ts>=? AND ts<?"
-            " AND state='sent' GROUP BY hour, called",
-            (since, chat, since, since + 86400),
-        ):
-            result[row["hour"]]["called" if row["called"] else "joined"] = row["count"]
-        return result
+    def oldest_decision(self) -> float:
+        """When the first decision still in the log was made, in any chat."""
+        return self._rows("SELECT MIN(ts) FROM decisions")[0][0] or 0.0
 
     # ---- token usage ----
 

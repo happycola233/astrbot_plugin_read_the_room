@@ -30,7 +30,9 @@ from .core.people import (
 from .core.render import HISTORY_CHARS, day_key, zone
 from .core.reply import writing_format
 from .core.settings import MAX_TEXT, SCHEMA, Settings, clean_config, clean_value
+from .core.statistics import SPANS, Statistics
 from .core.vision import vision_prompt
+from .core.words import IDLE_SECONDS
 
 if TYPE_CHECKING:
     from .main import ReadTheRoom
@@ -55,6 +57,7 @@ HEARTBEAT_SECONDS = 15
 # A round of remembering reads at most this many messages.
 MAX_RANGE = 300
 MAX_VERSIONS = 10
+USAGE_DAYS = 30
 MAX_DIARY = 3000
 # Most characters of one message when a merged forward is opened.
 FORWARD_TEXT = 3000
@@ -124,8 +127,12 @@ class Panel:
     def __init__(self, plugin: ReadTheRoom, context: Context, name: str):
         self.plugin = plugin
         self.store = plugin.store
+        self.statistics = Statistics(plugin.store)
         for path, handler, method, description in (
-            ("overview", self.overview, "GET", "总览"),
+            ("overview", self.overview, "GET", "有哪些聊天、模型和提醒"),
+            ("statistics", self.numbers, "GET", "群聊统计"),
+            ("words", self.words, "GET", "群里在聊什么"),
+            ("usage", self.usage, "GET", "每天用了多少 token"),
             ("live", self.live, "GET", "它正在做什么"),
             ("decisions", self.decisions, "GET", "决策记录"),
             ("decision", self.decision, "GET", "一次决策的完整请求"),
@@ -215,16 +222,13 @@ class Panel:
 
     @guarded
     async def overview(self) -> Any:
-        """Chats, today's numbers and anything that needs attention."""
+        """The chats, the models and anything that needs attention."""
         chats = []
         now = time.time()
-        today = datetime.now(zone()).replace(hour=0, minute=0, second=0, microsecond=0)
         for row in self.store.chats():
             chat = row["chat"]
             if not self.plugin.in_scope(chat):
                 continue
-            stats = self.store.day_stats(chat, today.timestamp())
-            waits = sorted(stats.pop("waits"))
             loop = self.plugin.loops.get(chat)
             muted = self.plugin.muted_until(chat)
             chats.append(
@@ -236,19 +240,11 @@ class Panel:
                     "state": loop.state if loop is not None else "idle",
                     "muted": max(0, round(muted - now)),
                     "model": self._model("", chat),
-                    "hours": self.store.hours(chat, today.timestamp()),
-                    "today": {
-                        **stats,
-                        "wait": waits[len(waits) // 2] if waits else None,
-                    },
                 }
             )
-        days = [day_key(now - offset * 86400) for offset in range(7)]
         return json_response(
             {
                 "chats": chats,
-                "usage": self.store.usage(days),
-                "days": days[::-1],
                 "models": self._models(),
                 "companions": [
                     {
@@ -261,6 +257,41 @@ class Panel:
                 "problems": self._problems(),
             }
         )
+
+    def _span(self) -> str:
+        span = self._text("span")
+        return span if span in SPANS else "today"
+
+    @guarded
+    async def numbers(self) -> Any:
+        """Who talks, when, with whom, and what the bot had to do with it."""
+        return json_response(
+            await asyncio.to_thread(
+                self.statistics.read, self._text("chat"), self._span(), time.time()
+            )
+        )
+
+    @guarded
+    async def words(self) -> Any:
+        """What a chat is about. Apart, because the dictionary takes seconds."""
+        chat = self._text("chat")
+        found = await asyncio.to_thread(
+            self.statistics.talk,
+            chat,
+            self._span(),
+            time.time(),
+            self.plugin.settings_of(chat).names,
+        )
+        words = self.statistics.words
+        asyncio.get_running_loop().call_later(IDLE_SECONDS + 1, words.rest)
+        return json_response({"words": found})
+
+    @guarded
+    async def usage(self) -> Any:
+        """What the models were asked in the last weeks, by day and purpose."""
+        now = time.time()
+        days = [day_key(now - offset * 86400) for offset in range(USAGE_DAYS)]
+        return json_response({"days": days[::-1], "usage": self.store.usage(days)})
 
     def _model(self, configured: str, chat: str = "") -> dict[str, Any]:
         """The model entry in use and what its settings say about it."""

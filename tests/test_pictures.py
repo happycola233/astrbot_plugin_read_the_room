@@ -1,6 +1,8 @@
 import io
 import os
+import zipfile
 
+from astrbot_plugin_read_the_room.core.face_pictures import unpack_face
 from astrbot_plugin_read_the_room.core.pictures import PictureFiles, make_preview
 from PIL import Image
 
@@ -61,3 +63,16 @@ def test_when_space_runs_out_the_models_lose_their_pictures_last(tmp_path):
     assert files.original("old") is None and files.original("new") is not None
     files.trim(needed)
     assert len(list(tmp_path.glob("*.jpg"))) == 2 and files.original("new") is None
+
+
+def test_a_face_comes_out_of_its_archive_small_and_see_through():
+    drawn, archive = io.BytesIO(), io.BytesIO()
+    Image.new("RGBA", (128, 128), (255, 200, 0, 0)).save(drawn, "PNG")
+    with zipfile.ZipFile(archive, "w") as files:
+        # Some archives hold a second picture for lists.
+        files.writestr("5/png/5_0.png", b"not this one")
+        files.writestr("5/png/5.png", drawn.getvalue())
+    face = unpack_face("5_base_1712825561", archive.getvalue())
+    with Image.open(io.BytesIO(face)) as image:
+        assert image.format == "WEBP" and image.size == (84, 84)
+        assert image.convert("RGBA").getpixel((40, 40))[3] == 0

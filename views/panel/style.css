@@ -1117,11 +1117,12 @@
 
 /* ---- pictures and faces in a text ---- */
 
+/* As large next to the words as QQ draws them. */
 .qq-face {
-  width: 22px;
-  height: 22px;
-  margin: 0 1px;
-  vertical-align: -5px;
+  width: 1.43em;
+  height: 1.43em;
+  margin: 0 0.12em;
+  vertical-align: -0.28em;
   object-fit: contain;
 }
 
@@ -1838,12 +1839,6 @@ button.quote:hover .ico {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.forward .qq-face {
-  width: 17px;
-  height: 17px;
-  vertical-align: -3.5px;
 }
 
 .forward > span {

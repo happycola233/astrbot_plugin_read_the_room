@@ -102,7 +102,7 @@ AstrBot 插件：让机器人像群友一样在 QQ 群里聊天。它看得懂�
 
 旁边的「清空上下文」让它不再看之前的聊天，换了人格或者说话方式以后用一次，它就不会照着旧的口气说话。聊天记录和记忆都留着，随时能撤销。在群里发 `/reset` 也一样。
 
-头像由你的浏览器直接从 QQ 的头像地址加载，加载不出来就显示名字的第一个字。
+头像和戳一戳的小图由你的浏览器直接从 QQ 加载，头像加载不出来就显示名字的第一个字。小黄脸是现在 QQ 里的样子：第一次用到某一个时，由运行 AstrBot 的机器从腾讯下载，存在插件数据的 `images/faces` 里；下载不了就用旧版的图。
 
 ### 提示词都能改
 
@@ -202,4 +202,4 @@ python -m pytest astrbot_plugin_read_the_room/tests
 
 ## 许可证
 
-MIT。小黄脸的名字来自 [Koishi QFace](https://github.com/koishijs/QFace)（MIT，见 `LICENSE-QFace`），页面上的图标来自 [Lucide](https://lucide.dev)（ISC，见 `LICENSE-Lucide`），英文和数字的字体是 [Outfit](https://github.com/Outfitio/Outfit-Fonts)（OFL，见 `LICENSE-Outfit`）。头像和小黄脸的图由浏览器直接从 QQ 的服务器加载。
+MIT。小黄脸的名字和图片地址来自 [Koishi QFace](https://github.com/koishijs/QFace)（MIT，见 `LICENSE-QFace`），页面上的图标来自 [Lucide](https://lucide.dev)（ISC，见 `LICENSE-Lucide`），英文和数字的字体是 [Outfit](https://github.com/Outfitio/Outfit-Fonts)（OFL，见 `LICENSE-Outfit`）。头像和小黄脸的图由浏览器直接从 QQ 的服务器加载。

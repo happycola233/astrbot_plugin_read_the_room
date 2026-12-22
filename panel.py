@@ -7,17 +7,20 @@ import base64
 import json
 import re
 import time
+import zipfile
 from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import aiohttp
 from astrbot.api import logger
 from astrbot.api.star import Context
 from astrbot.api.web import error_response, json_response, request, stream_response
 
 from .core import memory, prompts
 from .core.context import View, diary_text, gate_prompt, make_view, reply_prompt
+from .core.face_pictures import FACE_ARCHIVES, FACE_SOURCE, unpack_face
 from .core.models import Decision, Message
 from .core.people import (
     ALIAS_LENGTH,
@@ -40,6 +43,11 @@ if TYPE_CHECKING:
 PAGE_MESSAGES = 80
 # Most previews in one answer.
 MAX_PREVIEWS = 12
+# Most faces in one answer, how long to wait for one from QQ's server, and how
+# long to leave that server alone after it could not be reached.
+MAX_FACES = 40
+FACE_TIMEOUT = 6
+FACE_PAUSE = 600
 # A bigger original is not sent to the page; it gets the shrunk one.
 MAX_SHOWN = 8 * 1024 * 1024
 MIME = {
@@ -131,6 +139,7 @@ class Panel:
         self.plugin = plugin
         self.store = plugin.store
         self.statistics = Statistics(plugin.store)
+        self.faces_paused_until = 0.0
         for path, handler, method, description in (
             ("overview", self.overview, "GET", "有哪些聊天、模型和提醒"),
             ("statistics", self.numbers, "GET", "群聊统计"),
@@ -147,6 +156,7 @@ class Panel:
             ("learning", self.learning, "GET", "上次整理记忆的完整请求"),
             ("images", self.images, "GET", "图片描述"),
             ("pictures", self.pictures, "GET", "图片小图"),
+            ("faces", self.faces, "GET", "小黄脸的图"),
             ("forward", self.forward, "GET", "一条合并转发的全部内容"),
             ("image", self.save_image, "POST", "改图片描述"),
             ("thumb", self.thumb, "GET", "图片大图"),
@@ -831,6 +841,54 @@ class Panel:
             if data:
                 found[key] = data_url(data, ".webp")
         return json_response(found)
+
+    @guarded
+    async def faces(self) -> Any:
+        """QQ's current pictures of some small faces, as data URLs by name."""
+        names = [
+            name
+            for name in self._text("names").split(",")[:MAX_FACES]
+            if name in FACE_ARCHIVES
+        ]
+        timeout = aiohttp.ClientTimeout(total=FACE_TIMEOUT)
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+            found = await asyncio.gather(*(self._face(session, n) for n in names))
+        return json_response(
+            {
+                name: data_url(data, ".webp")
+                for name, data in zip(names, found, strict=True)
+                if data
+            }
+        )
+
+    async def _face(self, session: aiohttp.ClientSession, name: str) -> bytes | None:
+        """One face, fetched from QQ's server the first time it is shown."""
+        archive = FACE_ARCHIVES[name]
+        path = self.plugin.captioner.files.faces / f"{archive}.webp"
+        if path.is_file():
+            return path.read_bytes()
+        if time.time() < self.faces_paused_until:
+            return None
+        try:
+            async with session.get(FACE_SOURCE.format(archive)) as response:
+                response.raise_for_status()
+                packed = await response.read()
+            data = await asyncio.to_thread(unpack_face, archive, packed)
+        except (aiohttp.ClientConnectionError, TimeoutError) as error:
+            if time.time() >= self.faces_paused_until:
+                logger.warning(f"Could not reach QQ's server for its faces: {error!r}")
+            self.faces_paused_until = time.time() + FACE_PAUSE
+            return None
+        except (
+            aiohttp.ClientError,
+            OSError,
+            KeyError,
+            zipfile.BadZipFile,
+        ) as error:
+            logger.warning(f"QQ's picture of /{name} cannot be used: {error!r}")
+            return None
+        path.write_bytes(data)
+        return data
 
     @guarded
     async def thumb(self) -> Any:

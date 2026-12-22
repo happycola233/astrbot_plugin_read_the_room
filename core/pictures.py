@@ -124,8 +124,10 @@ class PictureFiles:
         self.folder = folder
         self.originals = folder / "originals"
         self.previews = folder / "previews"
+        # QQ's own small faces: few and tiny, so they stay.
+        self.faces = folder / "faces"
         self.sizes: dict[str, tuple[int, int]] = {}
-        for path in (folder, self.originals, self.previews):
+        for path in (folder, self.originals, self.previews, self.faces):
             path.mkdir(parents=True, exist_ok=True)
 
     def keep(self, key: str, data: bytes, shrunk: Path | None) -> Path:

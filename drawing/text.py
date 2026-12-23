@@ -6,6 +6,7 @@ ever used. So what is planned here is exactly what comes out, everywhere.
 
 from __future__ import annotations
 
+import os
 import re
 import struct
 from collections.abc import Sequence
@@ -14,7 +15,8 @@ from pathlib import Path
 
 from PIL import ImageFont
 
-FONTS = Path(__file__).resolve().parent / "fonts"
+# Whoever starts the drawing says where they are; see core/fonts.py.
+FONTS = Path(os.environ["READ_THE_ROOM_FONTS"])
 # For characters a font does not have, in this order.
 FALLBACK = ("Sans700", "Rest", "Hangul", "Signs", "Emoji")
 Fonts = str | tuple[str, ...]

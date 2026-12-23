@@ -137,6 +137,10 @@
   margin-top: 2px;
 }
 
+.notice .btn {
+  margin-left: auto;
+}
+
 /* ---- overview ---- */
 
 .span-bar {

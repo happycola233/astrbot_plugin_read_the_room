@@ -56,13 +56,14 @@ from .core.context import (
     target_images,
 )
 from .core.faces import FACE_IDS, reaction_label
+from .core.fonts import Fonts
 from .core.gate import is_trivial, just_spoke, parse_gate
 from .core.looking import Answer, find_face, look_at
 from .core.lookup import look_up
 from .core.loop import ChatLoop, Held, Run, Timing
 from .core.models import Attached, Decision, Fix, Message
 from .core.models import Reply as ParsedReply
-from .core.painter import DRAWN, ROOT, Painter, Picture, can_draw
+from .core.painter import DRAWN, ROOT, Painter, Picture
 from .core.people import clean_name, identify, name_index
 from .core.pictures import image_key, look_closely
 from .core.qq_pictures import QQPictures
@@ -215,12 +216,17 @@ class ReadTheRoom(Star):
             on_error=logger.warning,
         )
         self.painter = Painter(
-            self.store, self.statistics, self.captioner.files, self.qq_pictures
+            self.store,
+            self.statistics,
+            self.captioner.files,
+            self.qq_pictures,
+            Fonts(data),
         )
         # What the pictures say that were drawn lately, by picture key.
         self.drawn: dict[str, str] = {}
-        # Why pictures cannot be drawn.
-        self.missing = ""
+        # Fetches what drawing needs, and what went wrong with that.
+        self.preparing: asyncio.Task | None = None
+        self.unprepared = ""
         self.recorder = qq.SendRecorder(self._record_sent)
         self.sender = qq.SessionSender(self._unasked)
         self.claude = ClaudeSearches(
@@ -245,25 +251,50 @@ class ReadTheRoom(Star):
             self._watch(platform)
 
     async def initialize(self):
-        """Fetch what drawing needs if it is not there.
+        """Get ready to draw."""
+        if self.settings.report:
+            self.prepare_drawing()
 
-        AstrBot installs it together with the plugin, but it is gone after an
-        update of AstrBot's container.
+    def prepare_drawing(self) -> None:
+        """Fetch what drawing needs, as far as it is not there."""
+        if self.missing and not self.being_prepared:
+            self.preparing = self._spawn(self._prepare_drawing())
+
+    async def _prepare_drawing(self) -> None:
+        """AstrBot installs the renderer together with the plugin.
+
+        But it is gone after an update of AstrBot's container.
         """
-        if not can_draw():
-            self.missing = "画图要用的组件还在装"
-            self._spawn(self._install())
-
-    async def _install(self) -> None:
+        self.unprepared, painter = "", self.painter
         try:
-            await pip_installer.install(
-                requirements_path=str(ROOT / "requirements.txt")
-            )
+            if not painter.installed:
+                requirements = str(ROOT / "requirements.txt")
+                await pip_installer.install(requirements_path=requirements)
+                if not painter.installed:
+                    raise RuntimeError("装了，但是找不到")
+            if not painter.fonts.ready:
+                await painter.fonts.fetch()
         except Exception as error:
-            logger.warning(f"Could not install what drawing needs: {error}")
-            self.missing = f"画图要用的组件没装上：{error}"
-        else:
-            self.missing = "" if can_draw() else "画图要用的组件装了，但是找不到"
+            logger.warning(f"Could not fetch what drawing needs: {error}")
+            what = "字体没下载成" if painter.installed else "画图的组件没装上"
+            self.unprepared = f"{what}。{error}"
+
+    @property
+    def being_prepared(self) -> bool:
+        """Whether what drawing needs is just being fetched."""
+        return self.preparing is not None and not self.preparing.done()
+
+    @property
+    def missing(self) -> str:
+        """Why pictures cannot be drawn; empty if they can."""
+        painter = self.painter
+        if painter.installed and painter.fonts.ready:
+            return ""
+        if not self.being_prepared:
+            return self.unprepared or "画图要用的东西还没下载。"
+        if not painter.installed:
+            return "还在装画图的组件。"
+        return f"还在下载字体，已经 {painter.fonts.percent}%。"
 
     async def terminate(self):
         """Stop background work and put the QQ connection back as it was."""

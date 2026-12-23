@@ -153,6 +153,7 @@ class Panel:
             ("report", self.report, "GET", "群报有哪些画风、在用哪种"),
             ("report_picture", self.report_picture, "GET", "群报的样子"),
             ("send_report", self.send_report, "POST", "把群报的菜单图发出去"),
+            ("prepare_report", self.prepare_report, "POST", "下载画群报要用的东西"),
             ("usage", self.usage, "GET", "每天用了多少 token"),
             ("live", self.live, "GET", "它正在做什么"),
             ("decisions", self.decisions, "GET", "决策记录"),
@@ -324,8 +325,15 @@ class Panel:
                 "styles": list(STYLES),
                 "kinds": [[kind, name] for kind, (name, _) in KINDS.items()],
                 "missing": self.plugin.missing,
+                "preparing": self.plugin.being_prepared,
             }
         )
+
+    @guarded
+    async def prepare_report(self) -> Any:
+        """Fetch once more what drawing needs."""
+        self.plugin.prepare_drawing()
+        return await self.report()
 
     @guarded
     async def report_picture(self) -> Any:
@@ -1137,6 +1145,8 @@ class Panel:
             if before[key] and before[key] != texts.get(key):
                 self._keep_version(key, before[key])
         self.plugin.config.save_config()
+        if self.plugin.settings.report:
+            self.plugin.prepare_drawing()
         return json_response({"values": clean_config(self.plugin.config)})
 
     @guarded

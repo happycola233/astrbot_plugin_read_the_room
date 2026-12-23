@@ -1,11 +1,16 @@
 """Members ask in their own words; the right numbers of the right people must come out."""
 
 import asyncio
+import hashlib
+import io
+import tarfile
 import time
 from datetime import datetime
 from pathlib import Path
 
 import pytest
+from aiohttp import web
+from astrbot_plugin_read_the_room.core import fonts as fetched
 from astrbot_plugin_read_the_room.core.painter import Painter
 from astrbot_plugin_read_the_room.core.render import CST
 from astrbot_plugin_read_the_room.core.report import (
@@ -20,6 +25,7 @@ from astrbot_plugin_read_the_room.core.statistics import Statistics
 from astrbot_plugin_read_the_room.drawing import CHAT as THE_CHAT
 from astrbot_plugin_read_the_room.drawing import STYLES
 
+from .conftest import FONTS
 from .helpers import CHAT, HUA, LI, WANG, chat_with, message
 
 BOT = ""
@@ -162,7 +168,7 @@ def painter(*said, **meta) -> Painter:
     store = chat_with(*said)
     for key, value in meta.items():
         store.set_meta(f"{key}:{CHAT}", value)
-    return Painter(store, Statistics(store), files=None, web=None)
+    return Painter(store, Statistics(store), files=None, web=None, fonts=None)
 
 
 def ask(asked: Painter, asker=WANG, **wish):
@@ -251,6 +257,7 @@ def test_next_to_the_name_of_a_chat_stands_its_own_picture(chat, face):
     assert (avatars[THE_CHAT], avatars[LI]) == (face, f"person {LI}")
 
 
+@pytest.mark.skipif(not FONTS.is_dir(), reason="needs the fonts")
 @pytest.mark.parametrize("style", STYLES)
 def test_every_picture_can_be_made_of_very_little(style):
     """A small group on its first day: no faces, no stickers, hardly any words."""
@@ -271,3 +278,41 @@ def test_every_picture_can_be_made_of_very_little(style):
         )
         files = {"avatars": {}, "faces": {}, "stickers": {}}
         assert module.PICTURES[kind](Facts({**one.data, "files": files}))
+
+
+def test_the_fonts_come_from_the_first_place_that_really_has_them(
+    tmp_path, monkeypatch
+):
+    """Mirrors come and go, and some answer with a page of their own."""
+    packed = io.BytesIO()
+    with tarfile.open(fileobj=packed, mode="w:xz") as archive:
+        info = tarfile.TarInfo("Sans700.ttf")
+        info.size = 4
+        archive.addfile(info, io.BytesIO(b"font"))
+    good = packed.getvalue()
+    monkeypatch.setattr(fetched, "SHA256", hashlib.sha256(good).hexdigest())
+
+    async def answer(request):
+        return web.Response(body=good if request.path == "/good" else b"<html>")
+
+    async def run():
+        app = web.Application()
+        app.router.add_get("/{name:page|good}", answer)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        address = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        bad = [f"{address}/gone", f"{address}/page"]
+        nowhere = fetched.Fonts(tmp_path / "a", bad)
+        with pytest.raises(RuntimeError, match="回了 404.*给的文件不对"):
+            await nowhere.fetch()
+        found = fetched.Fonts(tmp_path / "b", [*bad, f"{address}/good"])
+        await found.fetch()
+        await runner.cleanup()
+        return nowhere, found
+
+    nowhere, found = asyncio.run(run())
+    assert not nowhere.ready
+    assert found.ready and (found.folder / "Sans700.ttf").read_bytes() == b"font"
+    assert list((tmp_path / "b").iterdir()) == [found.folder]

@@ -65,7 +65,8 @@ export function reportTab(bridge, current, saved) {
 
   function render() {
     const kinds = about.kinds.filter(([name]) => name !== "menu");
-    view.innerHTML = `${about.missing ? `<div class="notice">${icon("alert")}<div><b>现在画不了图</b><p>${esc(about.missing)}</p></div></div>` : ""}
+    const again = `<button class="btn small" type="button" data-do="report-prepare">${icon("refresh")}<span>下载</span></button>`;
+    view.innerHTML = `${about.missing ? `<div class="notice">${icon("alert")}<div><b>现在画不了图</b><p id="report-missing">${esc(about.missing)}</p></div>${about.preparing ? "" : again}</div>` : ""}
       <section class="card">
         <div class="card-head"><h2>群报的画风</h2></div>
         <p class="lead">群友问「谁话最多」「看看我的」，它就画一张图发出来。没点名要哪种时，用你在这里选的；说「换成漫画版」，只管那一次。下面是用这个聊天的数据画的。</p>
@@ -86,6 +87,18 @@ export function reportTab(bridge, current, saved) {
         <div class="foot"><button class="btn tonal" type="button" data-do="report-menu">${icon("eye")}<span>看菜单图</span></button></div>
       </section>`;
     refill();
+    if (about.preparing) void follow($("report-missing"));
+  }
+
+  // The download takes a minute, and the page says how far it is.
+  async function follow(line) {
+    while (line?.isConnected) {
+      await new Promise((done) => setTimeout(done, 1500));
+      about = await bridge.apiGet("report");
+      if (!line.isConnected) return;
+      if (!about.preparing) return render();
+      line.textContent = about.missing;
+    }
   }
 
   function refill() {
@@ -155,6 +168,11 @@ export function reportTab(bridge, current, saved) {
         const { key } = button.dataset;
         await save({ [key === "on" ? "report" : key]: !about[key] });
         view.querySelector(`[data-key="${key}"]`).focus();
+      }),
+    "report-prepare": (button) =>
+      attempt(button, async () => {
+        about = await bridge.apiPost("prepare_report", {});
+        render();
       }),
     "report-menu": () => {
       const { group, name } = current();

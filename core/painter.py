@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ..drawing import CHAT
+from .fonts import Fonts
 from .people import find_members
 from .pictures import PictureFiles
 from .qq_pictures import QQPictures
@@ -55,11 +56,6 @@ DRAWN = "群报，"
 ASKER = frozenset(("我", "自己", "我自己", "本人", "俺"))
 MYSELF = frozenset(("你", "你自己", "机器人", "bot"))
 EVERYBODY = frozenset(("大家", "全群", "群里", "群友", "所有人", "全部", "全体"))
-
-
-def can_draw() -> bool:
-    """Whether everything that is needed for drawing is installed."""
-    return find_spec(RENDERER) is not None
 
 
 @dataclass(slots=True)
@@ -108,6 +104,7 @@ class Painter:
         statistics: Counts the messages.
         files: The pictures members sent, for the stickers.
         web: Fetches avatars and faces.
+        fonts: The fonts, which have to be there before anything is drawn.
     """
 
     def __init__(
@@ -116,12 +113,19 @@ class Painter:
         statistics: Statistics,
         files: PictureFiles,
         web: QQPictures,
+        fonts: Fonts,
     ):
         self.store = store
         self.statistics = statistics
         self.files = files
         self.web = web
+        self.fonts = fonts
         self.free = asyncio.Semaphore(PARALLEL)
+
+    @property
+    def installed(self) -> bool:
+        """Whether the renderer is there."""
+        return find_spec(RENDERER) is not None
 
     # ---- what goes into a picture ----
 
@@ -367,15 +371,18 @@ class Painter:
                     raise RuntimeError(str(error) or "画得太久") from error
         raise AssertionError("unreachable")
 
-    @staticmethod
-    async def _run(payload: bytes) -> bytes:
+    async def _run(self, payload: bytes) -> bytes:
         process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
             "drawing",
             cwd=ROOT,
-            # The renderer may be installed where only this process looks.
-            env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))},
+            env={
+                **os.environ,
+                # The renderer may be installed where only this process looks.
+                "PYTHONPATH": os.pathsep.join(filter(None, sys.path)),
+                "READ_THE_ROOM_FONTS": str(self.fonts.folder),
+            },
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

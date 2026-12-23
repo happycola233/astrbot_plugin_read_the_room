@@ -59,7 +59,7 @@ from .core.lookup import look_up
 from .core.loop import ChatLoop, Held, Run, Timing
 from .core.models import Attached, Decision, Fix, Message
 from .core.models import Reply as ParsedReply
-from .core.painter import ROOT, Painter, Picture, can_draw
+from .core.painter import DRAWN, ROOT, Painter, Picture, can_draw
 from .core.people import clean_name, identify, name_index
 from .core.pictures import image_key, look_closely
 from .core.qq_pictures import QQPictures
@@ -1507,7 +1507,8 @@ class ReadTheRoom(Star):
     def _fix_captions(self, run: Run, fixes: list[Fix]) -> None:
         """Take over better descriptions of pictures the model saw for itself.
 
-        What the user wrote stays.
+        What the user wrote stays, and so do the exact numbers of a picture
+        that was drawn here.
         """
         for fix in fixes:
             keys = {
@@ -1517,7 +1518,12 @@ class ReadTheRoom(Star):
             }
             row = self.store.image(keys.pop()) if len(keys) == 1 else None
             caption = clean_caption(fix.text)
-            if row is None or row["edited"] == BY_USER or caption == row["caption"]:
+            if (
+                row is None
+                or row["edited"] == BY_USER
+                or row["caption"].startswith(DRAWN)
+                or caption == row["caption"]
+            ):
                 continue
             self.store.set_caption(row["key"], caption, edited=BY_BOT)
             run.data.setdefault("fixed", []).append(fix.number)

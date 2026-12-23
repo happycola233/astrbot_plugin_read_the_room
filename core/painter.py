@@ -50,6 +50,8 @@ SHOWN = {
     "topics": ("topics",),
     "faces": ("stickers", "faces"),
 }
+# How the description of a drawn picture begins in the chat log.
+DRAWN = "群报，"
 ASKER = frozenset(("我", "自己", "我自己", "本人", "俺"))
 MYSELF = frozenset(("你", "你自己", "机器人", "bot"))
 EVERYBODY = frozenset(("大家", "全群", "群里", "群友", "所有人", "全部", "全体"))
@@ -78,7 +80,7 @@ class Picture:
     @property
     def caption(self) -> str:
         """What the chat log says instead of the picture."""
-        return f"群报，{self.name}：{self.facts}"
+        return f"{DRAWN}{self.name}：{self.facts}"
 
     def heading(self, among: list[Picture]) -> str:
         """The line above it among several pictures, which tells them apart."""

@@ -174,7 +174,7 @@ BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
     PLUGIN_NAME,
     "happycola233",
     "让机器人像群友一样聊天：看懂上下文和图片，自己判断什么时候开口，记得自己说过什么",
-    "1.7.1",
+    "1.7.2",
 )
 class ReadTheRoom(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -212,7 +212,6 @@ class ReadTheRoom(Star):
         # Messages withdrawn before they were stored, by chat and message ID.
         self.early_recalls: dict[tuple[str, str], tuple[float, str]] = {}
         self.tasks: set[asyncio.Task] = set()
-        self.closing = False
         # When somebody was last poked, by chat and QQ number.
         self.poked: dict[tuple[str, str], float] = {}
         self.panel = Panel(self, context, PLUGIN_NAME)
@@ -242,10 +241,9 @@ class ReadTheRoom(Star):
 
     async def terminate(self):
         """Stop background work and put the QQ connection back as it was."""
-        self.closing = True
+        for chat, loop in self.loops.items():
+            self._note_missed(chat, await loop.close())
         self.recorder.detach()
-        for loop in self.loops.values():
-            await loop.close()
         work = [*self.tasks, *self.fetching.values()]
         for task in work:
             task.cancel()
@@ -463,6 +461,9 @@ class ReadTheRoom(Star):
         try:
             run: Run | None = await held.future
         except asyncio.CancelledError:
+            # AstrBot is going down.
+            if called:
+                self._note_missed(message.chat, [message])
             if not held.future.cancel() and (run := held.future.result()) is not None:
                 run.done.set()
             raise
@@ -472,7 +473,9 @@ class ReadTheRoom(Star):
         # end is the end of the reply, whatever goes wrong in between.
         task = asyncio.current_task()
         if task is not None:
-            task.add_done_callback(lambda _: self._finish(run, event))
+            task.add_done_callback(
+                lambda done: self._finish(run, event, cut=done.cancelled())
+            )
             run.stop = task.cancel
         if run.cancelled:
             return
@@ -721,6 +724,8 @@ class ReadTheRoom(Star):
             return
         items = data.get("messages") if isinstance(data, dict) else None
         ignored, added = self.settings.ignore, 0
+        last = next(iter(self.store.window(chat, limit=1, everything=True)), None)
+        missed: list[Message] = []
         for item in items or []:
             sender = item.get("sender") or {}
             uid = str(item.get("user_id") or sender.get("user_id") or "")
@@ -745,6 +750,19 @@ class ReadTheRoom(Star):
             if parts and not self.store.resembles(message) and self.store.add(message):
                 added += 1
                 self._fetch_images(message, event.bot)
+                if message.is_self:
+                    # Something else spoke for the bot, so it was not away.
+                    missed = []
+                elif (
+                    last is not None
+                    and message.ts > last.ts
+                    and not message.hidden
+                    and self.call_of(message)[0]
+                ):
+                    missed.append(message)
+        self.store.set_note(
+            missed, prompts.OFFLINE.format(bot=self.settings_of(chat).bot)
+        )
         logger.info(f"Fetched {added} earlier messages of {chat}")
 
     # ---- pictures ----
@@ -1733,8 +1751,23 @@ class ReadTheRoom(Star):
 
         event.send = send
 
-    def _finish(self, run: Run, event: AstrMessageEvent) -> None:
-        """The event is through; write down how it went and let the chat go on."""
+    def _note_missed(self, chat: str, calls: list[Message]) -> None:
+        """Remember that these called the bot and got no answer.
+
+        Nobody in the chat is told. But when somebody asks later, the bot
+        should know that it did not ignore them.
+        """
+        note = prompts.MISSED.format(bot=self.settings_of(chat).bot)
+        self.store.set_note(calls, note)
+
+    def _finish(self, run: Run, event: AstrMessageEvent, *, cut: bool) -> None:
+        """The event is through; write down how it went and let the chat go on.
+
+        Args:
+            run: The reply.
+            event: The event that carried it.
+            cut: Whether the work was stopped from outside.
+        """
         for picture in run.data.get("pictures", []):
             # Nobody waits for it any more, if it is not done yet.
             picture.drawing.cancel()
@@ -1750,9 +1783,9 @@ class ReadTheRoom(Star):
             state = "stopped"
         else:
             state = "error"
-            run.data.setdefault("error", "没有发出任何消息")
-        if state in ("error", "timeout") and run.called and not self.closing:
-            self._spawn(self._own_up(run, event.bot))
+        if state == "error":
+            why = "写到一半被打断了，多半是正在重启" if cut else "没有发出任何消息"
+            run.data.setdefault("error", why)
         stats = {f"reply_{k}": v for k, v in run.data.get("stats", {}).items()}
         if sent:
             stats["wait"] = round(run.data["sent_at"] - run.first_seen, 1)
@@ -1786,31 +1819,13 @@ class ReadTheRoom(Star):
                     "fixed": run.data.get("fixed", []),
                 },
             )
+            if state in ("error", "timeout"):
+                calls = [target for target in run.targets if target.no in run.calls]
+                self._note_missed(run.chat, calls)
         except Exception as error:
             logger.error(f"Could not log a reply: {error}", exc_info=True)
         finally:
             run.done.set()
-
-    async def _own_up(self, run: Run, bot: Any) -> None:
-        """Show whoever called that their message was seen, though no answer comes."""
-        target = next(
-            (
-                target
-                for target in reversed(run.targets)
-                if target.mid
-                and not target.recalled
-                and (not run.calls or target.no in run.calls)
-            ),
-            None,
-        )
-        if target is None or self.muted_until(run.chat) > time.time():
-            return
-        try:
-            await qq.sign(bot, run.chat, target.mid)
-        except Exception as error:
-            logger.warning(f"[{run.chat}] Could not react to #{target.no}: {error}")
-            return
-        self.store.update_decision(run.decision.log, stats={"signed": target.no})
 
     # ---- the bot's own messages ----
 

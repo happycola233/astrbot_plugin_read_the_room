@@ -11,6 +11,7 @@ Whoever it just talked with need not wait for a lull to be heard again.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -20,6 +21,8 @@ from .models import Decision, Message
 
 # Most uncalled messages of the same person that are answered along with a call.
 MAX_EXTRA = 5
+# How long a reply may take to end when the plugin is switched off.
+CLOSE_SECONDS = 5
 
 
 @dataclass(slots=True)
@@ -225,14 +228,26 @@ class ChatLoop:
         until = time.monotonic() + self.timing().follow_seconds
         self.talking |= {target.uid: until for target in run.targets}
 
-    async def close(self) -> None:
-        """Let every held message go without a reply."""
+    async def close(self) -> list[Message]:
+        """Stop the reply being written and let every held message go.
+
+        Returns:
+            The queued messages that called the bot in vain.
+        """
         self.closed = True
+        waiting = [held.message for held in self.pending if held.called]
+        if self.run is not None:
+            done = self.run.done
+            if not self.run.sending:
+                self.run.cancel("error")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(done.wait(), CLOSE_SECONDS)
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
         self._release(self.pending)
         self.pending = []
+        return waiting
 
     # ---- internals ----
 
@@ -341,6 +356,10 @@ class ChatLoop:
                 # Someone called the bot while it was still making up its mind.
                 continue
             self.pending = [held for held in self.pending if held not in everything]
+            if all(held.future.done() for held in everything):
+                # AstrBot is going down, so nothing is left that could carry a
+                # reply. Whoever called was told so by whoever stopped it.
+                continue
             gone = {held.message.no for held in batch if held.message.recalled}
             if decision.reply and gone.intersection(decision.to):
                 decision.to = [number for number in decision.to if number not in gone]
@@ -363,8 +382,6 @@ class ChatLoop:
         targets = [held for held in batch if held.message.no in wanted]
         # An event whose pipeline was stopped meanwhile cannot carry anything.
         alive = [held for held in batch if not held.future.done()]
-        if not alive:
-            return
         carrier = min(
             [held for held in alive if held in targets] or alive,
             key=lambda held: (held.rank, -held.message.id),

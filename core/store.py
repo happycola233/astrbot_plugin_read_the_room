@@ -328,6 +328,14 @@ class Store:
             )
             self._link_images(message)
 
+    def set_note(self, messages: Iterable[Message], note: str) -> None:
+        """Put a remark below messages in the chat log."""
+        with self.lock, self.db:
+            self.db.executemany(
+                "UPDATE messages SET note=? WHERE id=?",
+                [(note, message.id) for message in messages],
+            )
+
     def recall(
         self, chat: str, mid: str, by: str = "", ts: float = 0
     ) -> Message | None:

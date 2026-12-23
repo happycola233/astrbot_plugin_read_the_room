@@ -203,6 +203,18 @@ def test_the_numbers_belong_to_whoever_is_asked_about():
             ask(chat, **unclear)
 
 
+def test_a_tie_has_the_same_winner_everywhere():
+    """The ranking had one member first, and the title went to the other."""
+    start = time.time() - 900
+    both = [(n, uid) for n in range(12) for uid in (WANG, LI)]
+    said = [message(uid, f"第 {n} 句", ts=start + n) for n, uid in both]
+    (one,) = ask(painter(*said), what="称号")
+    ranking = [person["uid"] for person in one.data["people"]]
+    title = one.data["titles"][0]
+    assert (title["key"], title["value"]) == ("most", 12)
+    assert ranking == [title["uid"], *(uid for uid, _ in title["next"])]
+
+
 def test_the_menu_does_not_give_the_answers_away():
     (menu,) = ask(painter(*talk()), what="你能看什么", asker=HUA)
     asked = menu.data["menu"]

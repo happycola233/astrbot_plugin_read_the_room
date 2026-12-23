@@ -96,6 +96,20 @@ def test_call_is_answered_without_asking_the_judge():
     asyncio.run(go())
 
 
+def test_closing_stops_the_writing_and_tells_who_still_waited():
+    async def go():
+        chat = Chat()
+        chat.say(WANG, called=True)
+        run = await chat.next_run()
+        chat.say(HUA)
+        late = chat.say(LI, called=True)
+        assert await chat.loop.close() == [late.message]
+        assert run.cancelled and run.done.is_set()
+        assert late.future.result() is None
+
+    asyncio.run(go())
+
+
 def test_call_during_the_judging_overrides_it():
     async def go():
         asked = asyncio.Event()
@@ -240,6 +254,8 @@ def test_event_that_ended_early_does_not_block_the_chat():
         chat = Chat()
         chat.say(WANG, called=True).future.cancel()
         await chat.settled()
+        # The page would show a decision as being written for ever.
+        assert not chat.decisions
         chat.say(LI, called=True)
         run = await chat.next_run()
         assert 2 in numbers(run)

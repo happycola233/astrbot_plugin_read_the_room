@@ -783,13 +783,13 @@ function renderDrawer(detail) {
     const cut = stats.cut ? "<p>说到一半对方撤回了，后面的没再发。</p>" : "";
     const result = detail.output ? `<div class="bubble">${messageHtml(detail.output)}</div>${cut}` : "";
     const better = fixed?.length ? `<p>看过原图，顺手把 ${[...new Set(fixed)].map(link).join("、")} 的图片说明改对了。</p>` : "";
-    const signed = stats.signed ? `<p>${detail.chat.includes(":GroupMessage:") ? `在 ${link(stats.signed)} 上贴了个「晕」` : "发了个「晕」"}，让对方知道它看到了，只是没回成。</p>` : "";
+    const kept = tone === "bad" && called ? "<p>什么都没发，聊天记录里记了一笔，它知道自己没回成。</p>" : "";
     steps.push(
       stepHtml(
         tone === "bad" ? "alert" : tone === "good" ? "check" : "x",
         outcome,
         stats.wait ? `从看到消息算起 ${seconds(stats.wait)}` : "",
-        result + better + (error ? `<p class="error">${esc(error)}</p>` : "") + signed,
+        result + better + (error ? `<p class="error">${esc(error)}</p>` : "") + kept,
         tone,
       ),
     );
@@ -940,7 +940,7 @@ function chatRow(item, previous) {
   }
   if (item.hidden) notes.push(["hidden", "在不理的名单里，没给它看"]);
   // The models are told more about where a lookup came from than people need.
-  if (item.note) notes.push([item.self ? "search" : "check", item.note.replace(/^你当时真的查过，上面的话是照查到的内容说的：|^你当时查过：/, "")]);
+  if (item.note) notes.push([item.self ? "search" : item.note.startsWith("已由") ? "check" : "alert", item.note.replace(/^你当时真的查过，上面的话是照查到的内容说的：|^你当时查过：/, "")]);
   const marked = state.range?.mark === item.no;
   if (item.poke) {
     return `${head}<p class="poke${marked ? " marked" : ""}" data-no="${item.no}" title="#${item.no}，${clock(item.ts)}">${pokeHtml(item.poke, name)}</p>`;

@@ -654,10 +654,12 @@ def contenders(days: list[Day], whole: Day) -> dict[str, list[tuple[int, str]]]:
         ("pokes", whole.pokes, 3),
     )
     found = {}
+    place = {uid: at for at, (uid, _) in enumerate(whole.messages.most_common())}
     for key, counts, least in candidates:
         order = sorted(
             ((count, uid) for uid, count in counts.items() if count and uid != BOT),
-            reverse=True,
+            # In a tie whoever is higher in the ranking comes first.
+            key=lambda one: (-one[0], place.get(one[1], len(place))),
         )
         if order and order[0][0] >= least:
             found[key] = order

@@ -1,8 +1,8 @@
 # 读空气
 
-AstrBot 插件：让机器人像群友一样在 QQ 群里聊天。它看得懂上下文和图片，自己判断什么时候开口，记得自己说过什么、做过什么、群友是谁。每一次为什么回、为什么不回，都能在管理页面里点开看。
+[AstrBot](https://github.com/AstrBotDevs/AstrBot) 插件：让 QQ 机器人像群友一样聊天。它看得懂上下文和图片，自己判断什么时候开口，记得自己说过什么、做过什么、群友是谁。每一次为什么回、为什么不回，都能在管理页面里点开看。
 
-只适配 SnowLuma（AstrBot 里选 aiocqhttp），别的 QQ 协议端没有试过。群聊、私聊都能用，需要 AstrBot 4.30 以上。
+只适配 [SnowLuma](https://github.com/SnowLuma)，别的 QQ 协议端没有试过。协议端就是登录 QQ、替机器人收发消息的程序，SnowLuma 的主仓库目前没有公开。群聊、私聊都能用，需要 AstrBot 4.30 以上。
 
 ## 解决哪些问题
 
@@ -22,15 +22,26 @@ AstrBot 插件：让机器人像群友一样在 QQ 群里聊天。它看得懂�
 | 插件 | 管什么 | 要不要装 |
 | --- | --- | --- |
 | 读空气 | 看消息，决定回不回、怎么说、怎么发，记住群友和自己做过什么，群报 | 必装 |
-| [GPT 联网](https://github.com/happycola233/astrbot_plugin_gpt_web) | 让 GPT 能上网，又不丢别的工具；还能读网页、看网页长什么样 | 用 GPT 又想上网才装 |
+| [GPT 联网](https://github.com/happycola233/astrbot_plugin_gpt_web) | 让 GPT 能上网，又不丢别的工具；还能读网页、给网页截图 | 用 GPT 又想上网才装 |
 | [表情包小偷](https://github.com/nagatoquin33/astrbot_plugin_stealer) | 攒表情包。把它的「表情包发送概率」设成 0，什么时候发由读空气决定 | 可选 |
 | [表达学习](https://github.com/happycola233/astrbot_plugin_expression_learner) | 学群友怎么说话 | 可选 |
 | [B 站视频发送](https://github.com/happycola233/astrbot_plugin_bilibili_video_sender) | 把 B 站链接变成视频 | 可选 |
 
-- **不用再装**：QQ 消息增强、更好的QQ聊天交互、Claude 工具记录。它们做的事，读空气自己会做。
-- **要停用**：天使之心、天使之魂、chat_plus、SpectreCore、心流主动回复。它们也会决定要不要回，或者也会记群友的事，一起开着会回两遍、记两份。
+有些插件和读空气做的是同一件事，不要一起开：
 
-管理页面的「总览」会检查这些，漏了什么、多了什么都写在最上面。
+| 插件 | 它是做什么的 | 和读空气一起 |
+| --- | --- | --- |
+| [QQ 消息增强](https://github.com/happycola233/astrbot_plugin_qq_message_plus) | 认出语音和合并转发，发小黄脸、@，分几条发 | 不用装，读空气自己会 |
+| [更好的QQ聊天交互](https://github.com/AcceleratorYue/astrbot_plugin_better_qq_chat) | 戳一戳、贴表情、撤回消息、取头像 | 不用装，戳人和贴表情读空气自己会 |
+| [Claude 工具记录](https://github.com/happycola233/astrbot_plugin_claude_tool_record) | 记下 Claude 搜过、打开过什么 | 不用装，读空气自己会 |
+| [天使之心](https://github.com/kawayiYokami/astrbot_plugin_angel_heart) | 判断群里什么时候该回 | 要停用，不然会回两遍 |
+| [chat_plus](https://github.com/Him666233/astrbot_plugin_group_chat_plus) | 判断群里什么时候该回 | 要停用，不然会回两遍 |
+| [SpectreCore](https://github.com/23q3/astrbot_plugin_SpectreCore) | 主动回复群里的消息 | 要停用，不然会回两遍 |
+| [心流主动回复](https://github.com/advent259141/Astrbot_plugin_Heartflow) | 主动回复群里的消息 | 要停用，不然会回两遍 |
+| [astrbot_plugin_group_chat](https://github.com/qa296/astrbot_plugin_group_chat) | 主动回复群里的消息 | 要停用，不然会回两遍 |
+| [天使之魂](https://github.com/kawayiYokami/astrbot_plugin_angel_memory) | 给机器人长期记忆 | 要停用，不然会记两份 |
+
+不用背下来：装好后打开管理页面的「总览」，漏了什么、多了什么都写在最上面。
 
 ## 模型怎么联网
 
@@ -39,7 +50,7 @@ AstrBot 插件：让机器人像群友一样在 QQ 群里聊天。它看得懂�
 | GPT | 装「GPT 联网」 | 能 |
 | Claude | 不装插件，在模型的「自定义请求体参数」里加下面这段 | 不能，只发最后的回复 |
 | Gemini 3 起 | 不装插件，在模型提供商里打开「启用原生搜索功能」 | 不能，没有实测过 |
-| 其他 | 不装插件，打开 AstrBot 的「启用网页搜索」。提供商选 AnySearch 可以不填密钥，每天有免费额度 | 能 |
+| 其他 | 不装插件，打开 AstrBot 的「启用网页搜索」。提供商选 [AnySearch](https://anysearch.com) 可以不填密钥，每天有免费额度 | 能 |
 
 翻聊天记录、看图、画群报这些工具，用哪家的模型都能先说一句。
 
@@ -122,7 +133,7 @@ Claude 用的这段，已经写了别的内容就合在同一个大括号里（�
 | `笑死/笑哭[分段]你也太离谱了` | 两条消息，第一条带小黄脸，中间像打字一样停一下 |
 | `[#12] 不是绝对` | 引用 #12 那条。一次回几个人时，各自引用各自的 |
 | `[@鹿鸣] 快来看` | @ 他，按名字找，不会 @ 错 |
-| `[表情包:无语]` | 从「表情包小偷」的收藏里挑一张 |
+| `[表情包:无语]` | 从[表情包小偷](https://github.com/nagatoquin33/astrbot_plugin_stealer)的收藏里挑一张 |
 | `[贴表情:赞]` | 在对方那条消息下面贴一个，可以只贴不说话 |
 | `[戳一戳:鹿鸣]` | 戳他一下 |
 

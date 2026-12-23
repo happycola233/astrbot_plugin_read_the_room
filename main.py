@@ -96,7 +96,7 @@ from .core.segments import (
 from .core.settings import Settings
 from .core.statistics import Statistics
 from .core.store import BY_BOT, BY_USER, Store
-from .core.vision import Captioner, clean_caption, vision_prompt
+from .core.vision import Captioner, can_see, clean_caption, vision_prompt
 from .drawing import STYLES
 from .panel import Panel
 
@@ -585,10 +585,11 @@ class ReadTheRoom(Star):
         return settings.private and target not in settings.ignore
 
     def joins(self, chat: str) -> bool:
-        """Whether it may speak in a chat without being called.
+        """Whether it takes part in a chat, or only answers when it is called.
 
-        In groups nobody chose it only answers. Joining in everywhere right
-        after the installation would come as a surprise.
+        In groups nobody chose it only answers. That it joins in everywhere,
+        and reads everything with models that cost money, would be a surprise
+        right after the installation.
         """
         _, kind, target = chat.split(":", 2)
         return kind != "GroupMessage" or target in self.settings.groups
@@ -873,6 +874,7 @@ class ReadTheRoom(Star):
             # The words can be read while the pictures are still on their way.
             self.store.save_parts(message)
         at_once = asyncio.Semaphore(4)
+        looks = self.joins(message.chat) and not message.hidden
 
         async def keep(part: dict[str, Any], look: bool) -> None:
             url = part.pop("url", "")
@@ -900,7 +902,8 @@ class ReadTheRoom(Star):
 
         await asyncio.gather(
             *(
-                keep(part, not message.hidden and index < MAX_DESCRIBED)
+                # In a group nobody chose it looks when it is called.
+                keep(part, looks and index < MAX_DESCRIBED)
                 for index, part in enumerate(message.images())
             )
         )
@@ -983,6 +986,9 @@ class ReadTheRoom(Star):
         await self.captioner.wait(keys, max(0.1, deadline - time.monotonic()))
 
     async def _describe(self, key: str, path: Path, sticker: bool) -> str:
+        model = self.provider_id(self.settings.vision_model)
+        if not can_see(self.context.get_provider_by_id(model)):
+            raise RuntimeError(f"「{model}」看不了图")
         files, pieces = await asyncio.to_thread(
             self.captioner.files.for_models, key, path
         )
@@ -1212,9 +1218,7 @@ class ReadTheRoom(Star):
 
     def _can_see(self, chat: str) -> bool:
         """Whether the model that replies in a chat takes pictures."""
-        provider = self.context.get_using_provider(chat or None)
-        senses = provider.provider_config.get("modalities") if provider else None
-        return not senses or "image" in senses
+        return can_see(self.context.get_using_provider(chat or None))
 
     def features(self, chat: str = "") -> Features:
         """What can be used in replies right now."""
@@ -2182,7 +2186,7 @@ class ReadTheRoom(Star):
 
     def _maybe_learn(self, chat: str) -> None:
         settings = self.settings
-        if not settings.memory or chat in self.learning:
+        if not settings.memory or not self.joins(chat) or chat in self.learning:
             return
         if self._tidy_due(chat):
             self._spawn(self.tidy(chat))

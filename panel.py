@@ -36,7 +36,7 @@ from .core.report import KINDS, NotUnderstood
 from .core.settings import MAX_TEXT, SCHEMA, Settings, clean_config, clean_value
 from .core.statistics import SPANS
 from .core.store import BY_USER
-from .core.vision import vision_prompt
+from .core.vision import can_see, vision_prompt
 from .drawing import STYLES
 
 if TYPE_CHECKING:
@@ -78,14 +78,17 @@ FORWARD_TEXT = 3000
 # and leads to the whole one.
 QUOTE_TEXT = 300
 COMPANIONS = (
-    ("astrbot_plugin_qq_message_plus", "QQ 消息增强", "把分段和小黄脸变成真的 QQ 消息"),
-    ("astrbot_plugin_stealer", "表情包小偷", "提供表情包"),
-    ("astrbot_plugin_claude_tool_record", "Claude 工具记录", "记下 Claude 搜过什么"),
-    ("astrbot_plugin_expression_learner", "表达学习", "学群友的说话方式"),
+    ("astrbot_plugin_gpt_web", "GPT 联网", "让 GPT 能上网，又不丢别的工具"),
+    ("astrbot_plugin_stealer", "表情包小偷", "攒表情包"),
+    ("astrbot_plugin_expression_learner", "表达学习", "学群友怎么说话"),
+    ("astrbot_plugin_bilibili_video_sender", "B 站视频发送", "把 B 站链接变成视频"),
 )
-# It pokes by itself, without knowing what is being talked about.
-POKER = "astrbot_plugin_better_qq_chat"
-POKER_SETTINGS = ("poke_back_enabled", "follow_poke_enabled")
+# What they are for is part of this plugin now.
+REPLACED = (
+    ("astrbot_plugin_qq_message_plus", "QQ 消息增强"),
+    ("astrbot_plugin_better_qq_chat", "更好的QQ聊天交互"),
+    ("astrbot_plugin_claude_tool_record", "Claude 工具记录"),
+)
 # Plugins that do the same job.
 TWICE = "它也会决定要不要回，一起开着会回两遍"
 RIVALS = (
@@ -129,6 +132,10 @@ def effort_of(config: dict[str, Any]) -> str:
         if value:
             return str(value)
     return ""
+
+
+def _quoted(labels: list[str]) -> str:
+    return "、".join(f"「{label}」" for label in labels)
 
 
 class Panel:
@@ -263,6 +270,7 @@ class Panel:
                     "name": self._chat_name(chat),
                     "bot": self.store.get_meta(f"me:{chat}"),
                     "group": ":GroupMessage:" in chat,
+                    "joins": self.plugin.joins(chat),
                     "state": loop.state if loop is not None else "idle",
                     "muted": max(0, round(muted - now)),
                     "model": self._model("", chat),
@@ -416,6 +424,7 @@ class Panel:
             "id": name,
             "found": provider is not None,
             "shared": not configured,
+            "sees": can_see(provider),
             "effort": effort_of(config),
             "tools": bool((config.get("custom_extra_body") or {}).get("tools")),
         }
@@ -432,26 +441,45 @@ class Panel:
         ]
 
     def _problems(self) -> list[str]:
-        """Things the user should know, in plain words."""
-        problems = [
+        """What is missing, not needed or in the way, in plain words."""
+        problems, plugin = [], self.plugin
+        if not plugin.settings.groups:
+            problems.append(
+                "还没选群，现在哪个群都只在被叫到时回。想让它自己插话，"
+                "在「设置」的「接管的群」里填上群号。"
+            )
+        problems += [
             f"「{label}」还开着。{why}，请把它停用。"
             for key, label, why in RIVALS
-            if self.plugin._star(key) is not None
+            if plugin._star(key) is not None
         ]
-        other = self.plugin._star(POKER)
-        if other is not None and self.plugin.settings.pokes:
-            settings = getattr(other, "config", None) or {}
-            if any(settings.get(key) for key in POKER_SETTINGS):
-                problems.append(
-                    "「更好的QQ聊天交互」也会自己戳人，会戳两遍。"
-                    "把它的「被戳反戳」和「跟戳」关掉。"
-                )
+        spare = [label for key, label in REPLACED if plugin._star(key) is not None]
+        if spare:
+            problems.append(f"可以停用{_quoted(spare)}了，那些事读空气自己会做。")
+        platform = plugin.context.get_config()["platform_settings"]
+        changes = {
+            "回复时的文本前缀": platform.get("reply_prefix"),
+            "回复时 @ 发送人": platform.get("reply_with_mention"),
+            "回复时引用发送人消息": platform.get("reply_with_quote"),
+            "启用分段回复": (platform.get("segmented_reply") or {}).get("enable"),
+        }
+        if on := [label for label, value in changes.items() if value]:
+            problems.append(
+                f"AstrBot 设置里的{_quoted(on)}还开着，会改动它写好的回复。请关掉。"
+            )
+        if plugin.settings.report and plugin.missing and not plugin.being_prepared:
+            problems.append("群报现在画不了图，只能用嘴说。原因在「群报」页。")
         for model in self._models():
             if not model["found"]:
                 problems.append(
                     f"找不到「{model['for']}」用的模型：{model['id'] or '没有配置'}。"
                 )
                 continue
+            if model["for"] == "看图" and not model["sees"]:
+                problems.append(
+                    f"「看图」用的模型看不了图：{model['id']}。"
+                    "换一个能看的，不然它不知道大家发了什么图。"
+                )
             heavy = ["带着联网工具"] if model["tools"] else []
             if model["effort"] in ("high", "xhigh", "max"):
                 heavy.append(f"思考强度是 {model['effort']}")

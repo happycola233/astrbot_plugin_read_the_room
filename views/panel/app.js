@@ -401,7 +401,8 @@ function renderDoing() {
   const now = state.live?.chats[state.chat] || { state: currentChat()?.state || "idle" };
   const replying = now.state === "replying" && now.to?.length;
   const people = replying ? `${now.to.slice(0, 2).join("、")}${now.to.length > 2 ? ` 等 ${now.to.length} 人` : ""}` : "";
-  const text = replying ? `正在回 ${people}` : LOOP_STATES[now.state] || "";
+  const resting = now.state === "idle" && !currentChat()?.joins ? "只在被叫到时回" : LOOP_STATES[now.state] || "";
+  const text = replying ? `正在回 ${people}` : resting;
   const tone = state.quiet && !replying ? "muted" : now.state;
   const label = tone === "muted" ? state.quiet : text;
   const step = !replying
@@ -1418,7 +1419,7 @@ function control(group, key, spec, value) {
         (item, index) =>
           `<span class="tag">${esc(item)}${names[item] ? `<small>${esc(names[item])}</small>` : ""}<button type="button" data-do="drop-tag" data-index="${index}" aria-label="去掉 ${esc(item)}">${icon("x")}</button></span>`,
       )
-      .join("")}<input type="text" placeholder="${value.length ? "再加一个" : { groups: "所有群，或填群号", names: `现在叫「${esc(botName())}」，填好按回车` }[key] || "填好按回车"}" aria-label="${label}" /></div>`;
+      .join("")}<input type="text" placeholder="${value.length ? "再加一个" : { groups: "填群号，按回车", names: `现在叫「${esc(botName())}」，填好按回车` }[key] || "填好按回车"}" aria-label="${label}" /></div>`;
   }
   if (spec.slider) {
     const { min, max, step } = spec.slider;

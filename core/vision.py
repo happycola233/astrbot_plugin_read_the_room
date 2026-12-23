@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
+from typing import Any
 
 from . import prompts
 from .models import Attached
@@ -27,6 +28,12 @@ CAPTION_NOISE = re.compile(
 CAPTION_MARKER = re.compile(r"[\[【]\s*(?:图片|表情包)\s*[：:]\s*(.*?)\s*[\]】]")
 
 Describe = Callable[[str, Path, bool], Awaitable[str]]
+
+
+def can_see(provider: Any) -> bool:
+    """Whether a model takes pictures, as far as its entry in AstrBot says."""
+    senses = provider.provider_config.get("modalities") if provider else None
+    return not senses or "image" in senses
 
 
 def vision_prompt(

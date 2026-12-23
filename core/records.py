@@ -217,9 +217,14 @@ def note_text(notes: list[str]) -> str:
     # A provider does not tell when its own try at a page failed.
     failed = {note.removeprefix("没打开 ") for note in notes if "没打开 " in note}
     calls = [note for note in notes if note.removeprefix("看了 ") not in failed]
-    text = "；".join(calls)
-    if len(text) > MAX_CHARS:
-        text = text[:MAX_CHARS] + "…"
+    # What it read says more than what it typed to find it, in case of too many.
+    calls.sort(key=lambda note: not note.startswith("看了"))
+    text = calls[0][:MAX_CHARS]
+    for number, call in enumerate(calls[1:], 1):
+        if len(text) + len(call) > MAX_CHARS:
+            text += f"；还有 {len(calls) - number} 次"
+            break
+        text += f"；{call}"
     if any(call.startswith(LOOKED) for call in calls):
         return f"你当时真的查过，上面的话是照查到的内容说的：{text}"
     if any(call.startswith(MISSED) for call in calls):

@@ -89,6 +89,7 @@ def test_unclear_questions_get_an_answer_the_model_can_act_on():
     assert "没有找到叫" in ask(store, person="张三")
     assert "看不懂日期" in ask(store, day="上上周")
     assert "没有找到" in ask(store, keywords="从没说过的话")
+    assert "记录从3月2日" in ask(store, day="前天")
     assert "没有 #99" in ask(store, around=99)
 
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import itertools
 import json
 import random
@@ -176,7 +177,31 @@ RESET_EXTRA = "_clean_group_context_session"
 # before a search of its own.
 COMMENTARY = "commentary"
 # Tools that are done at once, so nobody has to be told to wait.
-INSTANT_TOOLS = ("remember", "forget", "recall_message", "send_message_to_user")
+SEND_TOOL = "send_message_to_user"
+INSTANT_TOOLS = ("remember", "forget", "recall_message", SEND_TOOL)
+# What a reply may send with that tool. Words are written: then they are split
+# and paced like all others, and come before a search instead of replacing it.
+SEND_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "messages": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "type": {
+                        "type": "string",
+                        "enum": ["image", "record", "video", "file"],
+                    },
+                    "path": {"type": "string"},
+                    "url": {"type": "string"},
+                },
+                "required": ["type"],
+            },
+        }
+    },
+    "required": ["messages"],
+}
 STICKER_TOOLS = ("search_meme", "send_meme")
 REACTION_TOOLS = ("qq_react",)
 POKE_TOOLS = ("qq_poke",)
@@ -1348,8 +1373,12 @@ class ReadTheRoom(Star):
             "qq_recall" if settings.recall else "recall_message",
             *(() if settings.report else (REPORT_TOOL,)),
         ]
-        for name in spare if req.func_tool is not None else ():
-            req.func_tool.remove_tool(name)
+        tools = req.func_tool
+        for name in spare if tools is not None else ():
+            tools.remove_tool(name)
+        if tools is not None and (send := copy.copy(tools.get_tool(SEND_TOOL))):
+            send.description, send.parameters = prompts.SEND_FILES, SEND_PARAMETERS
+            tools.add_tool(send)
 
     def _errand(self, chat: str) -> Run:
         """A reply to nobody, for what the model says on its own in a chat."""
@@ -2132,9 +2161,12 @@ class ReadTheRoom(Star):
         run = run if run is not None and run.chat == chat else None
         before = REMARK.get()
         note = ""
-        if run is not None and not before and not run.data.get("sent"):
-            found = run.data.get("lookups", [])
-            note = note_text([*found, *tool_notes(run.data.get("calls", []))])
+        if run is not None and not before:
+            # Below the first message that came after it.
+            told = run.data.setdefault("told", [])
+            did = run.data.get("lookups", []) + tool_notes(run.data.get("calls", []))
+            note = note_text([one for one in did if one not in told])
+            told += did
         message = Message(
             chat=chat,
             uid="",

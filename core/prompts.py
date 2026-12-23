@@ -272,6 +272,12 @@ REPORT_PATHS = (
 )
 REPORT_WORDS = "现在画不了图，用嘴说。数字是这些，挑要紧的说：\n{pictures}"
 
+# AstrBot's tool for sending things, the way a reply gets it.
+SEND_FILES = (
+    "把图片、语音、视频或文件发到当前聊天，path 和 url 给一个就行。"
+    "文字不用工具发，直接写在回复里。"
+)
+
 # ---- describing pictures ----
 
 VISION_SYSTEM = (

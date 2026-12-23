@@ -166,6 +166,8 @@ def look_up(
     if not messages:
         if notes:
             return f"{notes}\n聊天记录里没有找到。"
+        if until and until <= (first := store.oldest(chat)):
+            return f"没有。这里的记录从{day_label(first)}开始，更早的都没有。"
         return "没有找到。换个说法，或者放宽条件再试。"
     view = make_view(store, chat, bot, messages)
     pages = -(-total // size)

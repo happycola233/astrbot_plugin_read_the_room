@@ -199,7 +199,10 @@ def test_the_note_says_what_was_looked_up_but_not_the_titles():
         '<工具记录 说明="…">\nweb_search「云朵 1.2」→ 共 9 条：云朵 1.1 发布｜云朵\n'
         "web_fetch https://example.com/a →「云朵 - 首页」\n</工具记录>\n是 1.2",
     )
-    assert note_text(found).endswith("：搜了「云朵 1.2」；看了 https://example.com/a")
+    assert note_text(found).endswith("：看了 https://example.com/a；搜了「云朵 1.2」")
+    # With too many of them, the page it read is still there.
+    many = note_text([*(f"搜了「{'云' * 60}{n}」" for n in range(9)), *found[1:]])
+    assert "看了 https://example.com/a；搜了" in many and many.endswith("；还有 5 次")
     # A failed lookup must not count as proof.
     failed = lookups(
         None,

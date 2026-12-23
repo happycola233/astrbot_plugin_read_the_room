@@ -2,7 +2,7 @@
 
 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 插件：让 QQ 机器人像群友一样聊天。它看得懂上下文和图片，自己判断什么时候开口，记得自己说过什么、做过什么、群友是谁。每一次为什么回、为什么不回，都能在管理页面里点开看。
 
-只适配 [SnowLuma](https://github.com/SnowLuma)，别的 QQ 协议端没有试过。协议端就是登录 QQ、替机器人收发消息的程序，SnowLuma 的主仓库目前没有公开。群聊、私聊都能用，需要 AstrBot 4.30 以上。
+只适配 SnowLuma（AstrBot 里选 aiocqhttp），别的 QQ 协议端没有试过。群聊、私聊都能用，需要 AstrBot 4.30 以上。
 
 ## 解决哪些问题
 

@@ -136,8 +136,8 @@ def test_faces_and_mentions_become_real_ones():
 
 
 def test_reactions_are_taken_out_and_only_known_ones_are_used():
-    reply = parse("[贴表情:赞]好耶[贴表情#12：👍][贴表情:不存在]")
-    assert reply.reactions == [(0, "76"), (12, "128077")]
+    reply = parse("[贴表情:大怨种]好耶[贴表情#12：👍][贴表情:不存在]")
+    assert reply.reactions == [(0, "344"), (12, "128077")]
     assert reply.text == "好耶"
     # Not saying anything and still leaving a sign is not silence.
     reply = parse("[不回][贴表情:/加油]")

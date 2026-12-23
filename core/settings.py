@@ -91,6 +91,7 @@ class Settings:
     look: bool = True
     stickers: int = 35
     limit_faces: bool = True
+    faces: bool = True
     reactions: bool = True
     pokes: bool = True
     recall: bool = True

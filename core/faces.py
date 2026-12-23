@@ -350,25 +350,19 @@ FACE_NAMES: dict[int, str] = {
 }
 FACE_IDS = {name: number for number, name in FACE_NAMES.items()}
 
-# What QQ lets people put below a message, as its open platform lists it:
+# Emoji that QQ lets people put below a message, as its open platform lists them:
 # https://bot.q.qq.com/wiki/develop/api-v2/openapi/emoji/model.html
-REACTION_FACES = """
-4 5 8 9 10 12 14 16 21 23 24 25 26 27 28 29 30 32 33 34 38 39 41 42 43 49 53
-60 63 66 74 75 76 78 79 85 89 96 97 98 99 100 101 102 103 104 106 109 111
-116 118 120 122 123 124 125 129 144 147 171 173 174 175 176 179 180 181 182
-183 201 203 212 214 219 222 227 232 240 243 246 262 264 265 266 267 268 269
-270 271 272 273 277 278 281 282 284 285 287 289 290 293 294 297 298 299 305
-306 307 314 315 318 319 320 322 324 326
-"""
+# Small faces can be put there as well. That list lacks the newer ones, so
+# whether they work is left to QQ.
 REACTION_EMOJI = (
     "☀☕☺✨❌❔🌹🍉🍎🍓🍜🍞🍧🍺🍻🎉🐛🐮🐳🐵👊👌👍👏👙👦👨💓💝💤💦💨💪📫🔥"
     "😁😂😄😊😌😏😒😓😔😘😚😜😝😭😰😳"
 )
 # Two that only exist as reactions.
 _REACTION_NAMES = {**FACE_NAMES, 246: "加油抱抱", 315: "加油"}
-_REACTION_CODES = {
-    _REACTION_NAMES[int(number)]: number for number in REACTION_FACES.split()
-} | {emoji: str(ord(emoji)) for emoji in REACTION_EMOJI}
+_REACTION_CODES = {name: str(number) for number, name in _REACTION_NAMES.items()} | {
+    emoji: str(ord(emoji)) for emoji in REACTION_EMOJI
+}
 
 
 def reaction_code(name: str) -> str:

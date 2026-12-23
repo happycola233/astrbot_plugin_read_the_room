@@ -244,6 +244,8 @@ class ReadTheRoom(Star):
         # Messages withdrawn before they were stored, by chat and message ID.
         self.early_recalls: dict[tuple[str, str], tuple[float, str]] = {}
         self.tasks: set[asyncio.Task] = set()
+        # Open pages end their connection when the plugin goes.
+        self.closing = False
         # When somebody was last poked, by chat and QQ number.
         self.poked: dict[tuple[str, str], float] = {}
         self.panel = Panel(self, context, PLUGIN_NAME)
@@ -298,6 +300,7 @@ class ReadTheRoom(Star):
 
     async def terminate(self):
         """Stop background work and put the QQ connection back as it was."""
+        self.closing = True
         for chat, loop in self.loops.items():
             self._note_missed(chat, await loop.close())
         self.recorder.detach()
@@ -1225,6 +1228,7 @@ class ReadTheRoom(Star):
         settings = self.settings
         return Features(
             remark=settings.remark,
+            face=settings.faces,
             sticker=settings.stickers > 0
             and self._star("astrbot_plugin_stealer") is not None,
             # QQ has no reactions in private chats.

@@ -170,6 +170,12 @@
         "default": true,
         "hint": "一条回复最多一个 QQ 表情；上一条带了，这一条就不带。"
       },
+      "faces": {
+        "type": "bool",
+        "description": "教它用小黄脸",
+        "default": true,
+        "hint": "告诉它可以在文字里写 /汪汪 这样的 QQ 表情、常用的有哪些。人格里已经写过用法的就关掉，免得说两遍；它写了照样会换成真的表情。"
+      },
       "reactions": {
         "type": "bool",
         "description": "贴表情",

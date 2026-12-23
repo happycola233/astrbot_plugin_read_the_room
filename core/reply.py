@@ -89,6 +89,8 @@ class Features:
 
     # Saying something before it goes and looks something up.
     remark: bool = True
+    # Being told about QQ's small faces; the persona may do that better.
+    face: bool = True
     sticker: bool = True
     react: bool = True
     poke: bool = True
@@ -104,6 +106,8 @@ def writing_format(features: Features) -> str:
         prompts.WRITING_QUOTE,
         prompts.WRITING_AT,
     ]
+    if features.face:
+        lines.append(prompts.WRITING_FACE)
     if features.sticker:
         lines.append(prompts.WRITING_STICKER)
     if features.react:

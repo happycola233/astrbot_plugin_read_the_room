@@ -11,7 +11,7 @@ tags:
   - 长期记忆
   - 戳一戳
   - 群聊统计
-version: v1.8.0
+version: v1.8.1
 author: happycola233
 repo: https://github.com/happycola233/astrbot_plugin_read_the_room
 astrbot_version: ">=4.30.0"

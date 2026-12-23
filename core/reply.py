@@ -52,7 +52,8 @@ AT_PATTERN = re.compile(
 )
 # Things the model copies from the look of the log.
 LOG_HEAD_PATTERN = re.compile(
-    r"^\s*(?:#\d+\s+)?(?:\d{1,2}:\d{2}\s+)?[^\s：:\n]{1,24}\(你\)\s*(?:回复\s*#?\d*)?\s*[：:]\s*",
+    r"^\s*(?:#\d+\s+)?(?:\d{1,2}:\d{2}\s+)?[^\s：:\n]{1,24}\(你\)(?:\[被撤回\])?\s*"
+    r"(?:回复[^\n：:「]{0,40}(?:「[^\n」]*」)?)?\s*[：:]\s*",
     re.M,
 )
 LOG_NOTE_PATTERN = re.compile(
@@ -440,6 +441,20 @@ def limit_faces(text: str, previous: str) -> str:
         for piece in "".join(result).split(SPLIT)
     ]
     return SPLIT.join(piece for piece in pieces if piece)
+
+
+def interrupted(target: Message, later: Iterable[Message]) -> bool:
+    """Whether somebody else spoke in between, so a reply needs a quote.
+
+    Args:
+        target: The message being answered.
+        later: What came after it.
+    """
+    return any(
+        message.uid != target.uid
+        and not (message.is_self or message.recalled or message.has("poke"))
+        for message in later
+    )
 
 
 def split_quotes(

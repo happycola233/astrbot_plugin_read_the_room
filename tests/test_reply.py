@@ -12,6 +12,7 @@ from astrbot_plugin_read_the_room.core.reply import (
     Features,
     cut,
     drop_parts,
+    interrupted,
     limit_faces,
     parse_reply,
     split_quotes,
@@ -47,6 +48,8 @@ def test_mentioning_the_silent_mark_is_not_silence():
     [
         ("#12 18:30 云朵(你)：在呢", "在呢"),
         ("云朵(你) 回复#9：在呢", "在呢"),
+        ("#12 18:30 云朵(你) 回复星屿#9：在呢", "在呢"),
+        ("云朵(你) 回复星屿「几点：八点」：在呢", "在呢"),
         ("云朵：在呢", "在呢"),
         ("在呢[图片：一只猫]", "在呢"),
         ("第一句\n\n第二句", "第一句[分段]第二句"),
@@ -160,6 +163,22 @@ def test_every_part_quotes_its_own_message():
         ("c", "没有这条")
     ]
     assert split_quotes("[#3]就回你", lambda n: "a") == [("a", "就回你")]
+
+
+@pytest.mark.parametrize(
+    ("later", "needed"),
+    [
+        ([], False),
+        ([message(LI, "路过")], True),
+        # Whoever is answered went on, or the bot said something itself.
+        ([message(WANG, "人呢"), message("", "我去翻翻")], False),
+        # Both are only a thin grey line in QQ.
+        ([message(LI, parts=[{"t": "poke", "uid": HUA}])], False),
+        ([message(LI, "说错了", recalled=NOON)], False),
+    ],
+)
+def test_a_quote_is_needed_once_somebody_else_spoke(later, needed):
+    assert interrupted(message(WANG, "云朵在吗"), later) is needed
 
 
 def test_parts_for_withdrawn_messages_are_dropped():

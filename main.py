@@ -80,6 +80,7 @@ from .core.reply import (
     SPLIT,
     Features,
     drop_parts,
+    interrupted,
     limit_faces,
     parse_reply,
     split_quotes,
@@ -137,8 +138,6 @@ POKE_SECONDS = 60
 # The bot pokes the same person at most this often.
 POKE_REST = 30
 DOWNLOAD_TIMEOUT = 20
-# The reply quotes its target once this many messages came in between.
-QUOTE_AFTER = 3
 # The pause before another message, in seconds: as long as somebody would type.
 TYPING_START, TYPING_CHAR, TYPING_MAX = 0.6, 0.08, 3.0
 HISTORY_COUNT = 100
@@ -220,7 +219,7 @@ BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
     PLUGIN_NAME,
     "happycola233",
     "让机器人像群友一样聊天：看懂上下文和图片，自己判断什么时候开口，记得自己说过什么",
-    "1.8.0",
+    "1.8.1",
 )
 class ReadTheRoom(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -1798,11 +1797,15 @@ class ReadTheRoom(Star):
     def _messages(self, run: Run, text: str) -> list[list[Any]]:
         """The messages a reply is sent as, made of AstrBot's components."""
         last = next((t for t in reversed(run.targets) if not t.recalled), None)
-        passed = len(self.store.newer(run.chat, last)) if last is not None else 0
-        people = {target.uid for target in run.targets}
         private = ":FriendMessage:" in run.chat
-        quote = passed >= QUOTE_AFTER or (run.called and len(people) > 1)
-        quote = quote and last is not None and not private
+        quote = False
+        if last is not None and not private:
+            # What it said before looking something up already stands below that
+            # message, with a quote of its own if it needed one.
+            above = [last, *run.data.get("remark", [])][-1]
+            quote = interrupted(last, self.store.newer(run.chat, above)) or (
+                run.called and len({target.uid for target in run.targets}) > 1
+            )
         pictures = {one.number: one for one in run.data.get("pictures", [])}
 
         def find(number: int) -> str:

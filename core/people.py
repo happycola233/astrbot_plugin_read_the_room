@@ -90,6 +90,10 @@ def label_members(
                 uid = str(one.get("uid") or "")
                 if uid in members and not one.get("self"):
                     wanted.setdefault(uid, "")
+        for one in message.reactions:
+            for uid in one["uids"]:
+                if uid in members:
+                    wanted.setdefault(uid, "")
         if not message.is_self:
             wanted[message.uid] = message.name
     labels: dict[str, str] = {}

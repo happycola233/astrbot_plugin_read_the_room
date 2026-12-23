@@ -222,10 +222,13 @@ def test_addition_by_the_same_person_rewrites_the_reply_once():
         chat = Chat()
         chat.say(WANG, called=True)
         first = await chat.next_run()
+        first.remarked = True
         chat.say(WANG, "还有一件事")
         assert first.cancelled and not chat.loop.may_send(first)
         second = await chat.next_run()
         assert numbers(second) == [1, 2] and second.redo == 1
+        # They were told already that it is looking something up.
+        assert second.remarked
         chat.say(WANG, "再补一句")
         assert not second.cancelled
         second.done.set()

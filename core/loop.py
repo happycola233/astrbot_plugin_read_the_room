@@ -81,6 +81,10 @@ class Run:
     # Newest message at the moment the reply was started.
     newest_id: int
     redo: int = 0
+    # It already told them that it is looking something up.
+    remarked: bool = False
+    # A scheduled task or the like: it answers nobody.
+    woken: bool = False
     started: float = field(default_factory=time.monotonic)
     first_seen: float = field(default_factory=time.monotonic)
     done: asyncio.Event = field(default_factory=asyncio.Event)
@@ -402,6 +406,7 @@ class ChatLoop:
             | (carry.calls if carry is not None else set()),
             newest_id=batch[-1].message.id,
             redo=carry.redo + 1 if carry is not None else 0,
+            remarked=carry is not None and carry.remarked,
             first_seen=(
                 carry.first_seen
                 if carry is not None

@@ -10,10 +10,12 @@ from astrbot_plugin_read_the_room.core.context import (
 from astrbot_plugin_read_the_room.core.models import Attached, Decision, Fix, Seen
 from astrbot_plugin_read_the_room.core.reply import (
     Features,
+    cut,
     drop_parts,
     limit_faces,
     parse_reply,
     split_quotes,
+    take_apart,
     with_pictures,
     without_pictures,
 )
@@ -98,8 +100,49 @@ def test_sticker_is_taken_out_once():
     assert parse("[表情包:抱抱你]").text == ""
 
 
-def test_parts_need_the_plugin_that_splits_them():
-    assert parse("一[分段]二", split=False).text == "一\n二"
+def test_a_long_answer_stays_in_one_piece_between_short_lines():
+    long = "字" * 200
+    assert cut(f"来了[分段]{long}[分段]{long}[分段]就这样") == [
+        "来了",
+        f"{long}\n{long}",
+        "就这样",
+    ]
+    assert cut(f"{long}[分段]{long}") == [f"{long}\n{long}"]
+    # The answer to somebody else is another message, however long this one is.
+    assert cut(f"[#3]{long}[分段]{long}[分段][#5]你也是") == [
+        f"[#3]{long}\n{long}",
+        "[#5]你也是",
+    ]
+    assert cut("一[分段]二[分段]三") == ["一", "二", "三"]
+
+
+def test_a_quote_or_a_mention_is_never_sent_alone():
+    assert parse("[#12][分段]在呢").text == "[#12]在呢"
+    assert parse("[@青柠][分段]在呢").text == f"[@{WANG}]在呢"
+    assert parse("在呢[分段][@青柠]").text == f"在呢[@{WANG}]"
+
+
+def test_faces_and_mentions_become_real_ones():
+    assert take_apart(f"[@{WANG}] 好耶/赞 看图[图2]") == [
+        ("at", WANG),
+        ("text", "好耶"),
+        ("face", "76"),
+        ("text", " 看图"),
+        ("picture", "2"),
+    ]
+    # Paths and links hold the names of faces, too.
+    for text in ("在 src/doge 里", "https://a.com/赞", "/赞同"):
+        assert take_apart(text) == [("text", text)]
+
+
+def test_reactions_are_taken_out_and_only_known_ones_are_used():
+    reply = parse("[贴表情:赞]好耶[贴表情#12：👍][贴表情:不存在]")
+    assert reply.reactions == [(0, "76"), (12, "128077")]
+    assert reply.text == "好耶"
+    # Not saying anything and still leaving a sign is not silence.
+    reply = parse("[不回][贴表情:/加油]")
+    assert (reply.silent, reply.text, reply.reactions) == (False, "", [(0, "315")])
+    assert not parse("[贴表情:赞]", react=False).reactions
 
 
 def test_faces_do_not_pile_up():

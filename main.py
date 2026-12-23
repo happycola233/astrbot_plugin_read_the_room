@@ -16,18 +16,20 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import itertools
 import json
 import random
-import re
 import sys
 import time
+from collections.abc import AsyncIterator
 from contextvars import ContextVar
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.message_components import At, Image, Plain, Reply
+from astrbot.api.message_components import At, Face, Image, Plain, Reply
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.core import pip_installer
@@ -41,6 +43,7 @@ from astrbot.core.utils.plugin_scope import current_plugin_id
 from mcp.types import CallToolResult, ImageContent, TextContent
 
 from . import qq
+from .claude import ClaudeSearches
 from .core import forget, memory, prompts
 from .core.context import (
     WINDOW_STEP,
@@ -52,7 +55,7 @@ from .core.context import (
     reply_prompt,
     target_images,
 )
-from .core.faces import FACE_NAMES
+from .core.faces import FACE_IDS, reaction_label
 from .core.gate import is_trivial, just_spoke, parse_gate
 from .core.looking import Answer, find_face, look_at
 from .core.lookup import look_up
@@ -63,7 +66,13 @@ from .core.painter import DRAWN, ROOT, Painter, Picture, can_draw
 from .core.people import clean_name, identify, name_index
 from .core.pictures import image_key, look_closely
 from .core.qq_pictures import QQPictures
-from .core.records import lookups, note_text, tool_lookups
+from .core.records import (
+    lookups,
+    note_text,
+    only_record,
+    tool_notes,
+    without_record,
+)
 from .core.render import day_key, span_label, use_zone
 from .core.reply import (
     SPLIT,
@@ -72,6 +81,7 @@ from .core.reply import (
     limit_faces,
     parse_reply,
     split_quotes,
+    take_apart,
     with_pictures,
     without_pictures,
 )
@@ -96,6 +106,8 @@ NOTE_KEY = "read_the_room_note"
 RUN_KEY = "read_the_room_run"
 LOOKS_KEY = "read_the_room_looks"
 CURRENT_RUN: ContextVar[Run | None] = ContextVar("read_the_room_run", default=None)
+# Set while something is sent that only comes before the reply.
+REMARK: ContextVar[bool] = ContextVar("read_the_room_remark", default=False)
 
 # Messages shown to the model that decides whether to speak.
 GATE_MESSAGES = 40
@@ -125,6 +137,8 @@ POKE_REST = 30
 DOWNLOAD_TIMEOUT = 20
 # The reply quotes its target once this many messages came in between.
 QUOTE_AFTER = 3
+# The pause before another message, in seconds: as long as somebody would type.
+TYPING_START, TYPING_CHAR, TYPING_MAX = 0.6, 0.08, 3.0
 HISTORY_COUNT = 100
 KEEP_DETAILS_SECONDS = 14 * 86400
 KEEP_DECISIONS = 5000
@@ -157,7 +171,13 @@ ERROR_EXTRA = "_llm_error_message"
 PERSONA_ERROR_EXTRA = "persona_custom_error_message"
 # Set by AstrBot's /reset and /new.
 RESET_EXTRA = "_clean_group_context_session"
+# The type of a message in which another plugin hands over what the model said
+# before a search of its own.
+COMMENTARY = "commentary"
+# Tools that are done at once, so nobody has to be told to wait.
+INSTANT_TOOLS = ("remember", "forget", "recall_message", "send_message_to_user")
 STICKER_TOOLS = ("search_meme", "send_meme")
+REACTION_TOOLS = ("qq_react",)
 POKE_TOOLS = ("qq_poke",)
 # Ours knows people by the names in the log, and shows the picture itself.
 AVATAR_TOOLS = ("qq_avatar",)
@@ -202,6 +222,12 @@ class ReadTheRoom(Star):
         # Why pictures cannot be drawn.
         self.missing = ""
         self.recorder = qq.SendRecorder(self._record_sent)
+        self.sender = qq.SessionSender(self._unasked)
+        self.claude = ClaudeSearches(
+            wanted=lambda: CURRENT_RUN.get() is not None,
+            on_searched=lambda found: self._note_searches(CURRENT_RUN.get(), found),
+        )
+        self.claude.attach()
         self.loops: dict[str, ChatLoop] = {}
         # Picture downloads by message ID.
         self.fetching: dict[int, asyncio.Task] = {}
@@ -244,6 +270,8 @@ class ReadTheRoom(Star):
         for chat, loop in self.loops.items():
             self._note_missed(chat, await loop.close())
         self.recorder.detach()
+        self.sender.detach()
+        self.claude.detach()
         work = [*self.tasks, *self.fetching.values()]
         for task in work:
             task.cancel()
@@ -261,6 +289,7 @@ class ReadTheRoom(Star):
         meta = platform.meta()
         if meta.name == "aiocqhttp" and hasattr(platform, "bot"):
             self.recorder.attach(platform.bot, meta.id)
+            self.sender.attach(platform)
 
     @property
     def settings(self) -> Settings:
@@ -353,10 +382,9 @@ class ReadTheRoom(Star):
     async def remember(self, event: AstrMessageEvent):
         """Store every message before anything is decided about it.
 
-        Runs after QQ 消息增强 (priority 100), so voice messages are text and
-        merged forwards are expanded. AstrBot's own answer to the message is
-        switched off here; ``decide`` switches it back on for the one event
-        that carries a reply.
+        AstrBot has turned voice messages into text by now. Its own answer to
+        the message is switched off here; ``decide`` switches it back on for
+        the one event that carries a reply.
 
         Args:
             event: Any event of the QQ platform.
@@ -481,7 +509,7 @@ class ReadTheRoom(Star):
             return
         CURRENT_RUN.set(run)
         event.set_extra(RUN_KEY, run)
-        self._silence_errors(event, run)
+        self._guard_sends(event, run)
         event.should_call_llm(False)
         event.is_at_or_wake_command = True
         event._has_send_oper = False
@@ -525,6 +553,15 @@ class ReadTheRoom(Star):
             return not settings.groups or target in settings.groups
         return settings.private and target not in settings.ignore
 
+    def joins(self, chat: str) -> bool:
+        """Whether it may speak in a chat without being called.
+
+        In groups nobody chose it only answers. Joining in everywhere right
+        after the installation would come as a surprise.
+        """
+        _, kind, target = chat.split(":", 2)
+        return kind != "GroupMessage" or target in self.settings.groups
+
     def call_of(self, message: Message) -> tuple[bool, bool]:
         """Whether a message addresses the bot, and whether only by its name.
 
@@ -566,6 +603,8 @@ class ReadTheRoom(Star):
         kind = raw.get("notice_type")
         if kind in ("group_recall", "friend_recall"):
             self._note_recall(chat, raw)
+        elif kind == "group_msg_emoji_like":
+            self._note_reactions(chat, raw)
         elif raw.get("sub_type") == "poke":
             return await self._note_poke(chat, raw, bot)
         return None
@@ -609,6 +648,23 @@ class ReadTheRoom(Star):
             return None
         self.store.add(message)
         return message if poke["self"] and not by_bot else None
+
+    def _note_reactions(self, chat: str, raw: dict[str, Any]) -> None:
+        """Remember who put what below a message, also when the bot did it."""
+        uid = str(raw.get("user_id") or "0")
+        if uid in self.settings.ignore:
+            return
+        who = "" if uid == str(raw.get("self_id")) else uid
+        for like in raw.get("likes") or []:
+            code = str(like.get("emoji_id") or "")
+            if code.isdecimal():
+                self.store.react(
+                    chat,
+                    str(raw.get("message_id") or ""),
+                    who,
+                    code,
+                    on=raw.get("sub_type") != "remove",
+                )
 
     def _note_recall(self, chat: str, raw: dict[str, Any]) -> None:
         """Mark a withdrawn message, and stop whatever was about to answer it."""
@@ -1045,6 +1101,8 @@ class ReadTheRoom(Star):
 
     async def _judge(self, chat: str, batch: list[Held]) -> Decision:
         """Ask the small model whether to join in."""
+        if not self.joins(chat):
+            return Decision(False, source="off")
         settings = self.settings_of(chat)
         new = [held.message for held in batch]
         await self._images_ready(new)
@@ -1082,6 +1140,8 @@ class ReadTheRoom(Star):
         return decision
 
     def _log_decision(self, chat: str, batch: list[Held], decision: Decision) -> None:
+        if decision.source == "off":
+            return
         stats = {
             f"gate_{key}": value
             for key, value in decision.data.pop("stats", {}).items()
@@ -1127,14 +1187,15 @@ class ReadTheRoom(Star):
 
     def features(self, chat: str = "") -> Features:
         """What can be used in replies right now."""
-        helper = self._star("astrbot_plugin_qq_message_plus")
+        settings = self.settings
         return Features(
-            split=helper is not None,
-            at=True,
-            sticker=self.settings.stickers > 0
+            remark=settings.remark,
+            sticker=settings.stickers > 0
             and self._star("astrbot_plugin_stealer") is not None,
-            poke=self.settings.pokes,
-            look=self.settings.look and self._can_see(chat),
+            # QQ has no reactions in private chats.
+            react=settings.reactions and ":FriendMessage:" not in chat,
+            poke=settings.pokes,
+            look=settings.look and self._can_see(chat),
         )
 
     async def _poke(self, chat: str, bot: Any, uid: str) -> bool:
@@ -1229,6 +1290,7 @@ class ReadTheRoom(Star):
             added=run.redo > 0,
         )
         run.data["view"] = view
+        run.data["features"] = features
         run.data["seen"] = [one.picture for one in attached]
         run.data["written_at"] = time.time()
         req.system_prompt = f"{req.system_prompt or ''}\n\n{built.rules}".strip()
@@ -1237,10 +1299,10 @@ class ReadTheRoom(Star):
         req.image_urls = [path for one in attached for path in one.files]
         req.audio_urls = []
         self._drop_redundant(req)
-        # Stickers and pokes are written into the reply instead, which needs no
-        # second request.
+        # These are written into the reply instead, which needs no second request.
         spare = [
             *(STICKER_TOOLS if features.sticker else ()),
+            *(REACTION_TOOLS if features.react else ()),
             *(POKE_TOOLS if features.poke else ()),
             *(AVATAR_TOOLS if features.look else (LOOK_TOOL,)),
             # Ours knows messages by number, the other needs them quoted.
@@ -1250,15 +1312,28 @@ class ReadTheRoom(Star):
         for name in spare if req.func_tool is not None else ():
             req.func_tool.remove_tool(name)
 
+    def _errand(self, chat: str) -> Run:
+        """A reply to nobody, for what the model says on its own in a chat."""
+        run = Run(chat, Decision(True, source="called"), [], newest_id=0, woken=True)
+        run.data["view"] = self._view(chat)
+        # Without a message to answer, words and pictures are all it has.
+        run.data["features"] = replace(
+            self.features(chat), remark=False, sticker=False, react=False, poke=False
+        )
+        return run
+
     async def _fill_wakeup(self, event: AgentWakeupEvent, req: ProviderRequest) -> None:
         """Let a scheduled task see the chat it will speak in."""
         chat = event.unified_msg_origin
         if not self.store.window(chat, limit=1) or not self.in_scope(chat):
             return
-        settings, features = self.settings, self.features(chat)
+        run = self._errand(chat)
+        CURRENT_RUN.set(run)
+        event.set_extra(RUN_KEY, run)
+        settings, features = self.settings, run.data["features"]
         built = reply_prompt(
-            self._view(chat),
-            Decision(True, source="called"),
+            run.data["view"],
+            run.decision,
             [],
             features=features,
             now=time.time(),
@@ -1305,7 +1380,10 @@ class ReadTheRoom(Star):
             run_context: The agent run, holding the messages about to be sent.
         """
         run: Run | None = event.get_extra(RUN_KEY)
-        if run is None or not run.decision.log:
+        if run is None:
+            return
+        run.data["context"] = run_context
+        if not run.decision.log:
             return
         sent = [(m.role, message_text(m)) for m in run_context.messages]
         tools = getattr(run_context, "tools", None)
@@ -1321,7 +1399,7 @@ class ReadTheRoom(Star):
 
     @filter.on_using_llm_tool()
     async def note_tool(self, event: AstrMessageEvent, tool: Any, tool_args: Any):
-        """Let the page show what the model is using, right now and later.
+        """Send what the model says before it uses a tool, and note which one.
 
         Args:
             event: The event that carries the reply.
@@ -1330,6 +1408,14 @@ class ReadTheRoom(Star):
         """
         if (run := event.get_extra(RUN_KEY)) is None:
             return
+        # AstrBot shows its hooks no answer that asks for tools, but it already
+        # stands in the conversation. It may ask for several.
+        asking = run.data["context"].messages[-1]
+        if asking.role == "assistant" and asking is not run.data.get("asking"):
+            run.data["asking"] = asking
+            self._note_searches(run, lookups(None, message_text(asking)))
+            if not run.woken:
+                await self._hear_aside(event, run, asking)
         run.data["tool"] = tool.name
         asked = {
             key: value[:MAX_ARGUMENT] if isinstance(value, str) else value
@@ -1362,7 +1448,7 @@ class ReadTheRoom(Star):
     async def keep_response(self, event: AstrMessageEvent, response: LLMResponse):
         """Read the answer before other plugins change it.
 
-        Runs before Claude 工具记录 (priority 100000) takes its record out.
+        Runs before GPT 联网 (priority 100000) takes its record out.
 
         Args:
             event: The event that carries the reply.
@@ -1373,8 +1459,8 @@ class ReadTheRoom(Star):
             return
         run.data["raw"] = response.completion_text or ""
         run.data["thinking"] = response.reasoning_content or ""
-        run.data.setdefault("lookups", []).extend(
-            lookups(response.raw_completion, response.completion_text or "")
+        self._note_searches(
+            run, lookups(response.raw_completion, response.completion_text or "")
         )
         run.data["stats"] = {
             **tokens(response),
@@ -1402,7 +1488,7 @@ class ReadTheRoom(Star):
     async def keep_outcome(
         self, event: AstrMessageEvent, run_context: Any, response: LLMResponse | None
     ):
-        """Note how the run ended and what was looked up on the way.
+        """Note how the run ended and what the model was thinking.
 
         Args:
             event: The event that carries the reply.
@@ -1415,26 +1501,107 @@ class ReadTheRoom(Star):
         run.data["end"] = run_context.run_end_reason
         if run_context.run_end_reason == "error":
             run.data["error"] = str(run_context.run_error or "模型没有给出回复")[:500]
-        earlier: list[str] = []
         thinking: list[str] = []
         for message in run_context.messages:
             if message.role == "assistant":
-                earlier += lookups(None, message_text(message))
                 thinking += thoughts(message)
         if thinking:
             # Between tool calls too, not only before the final answer.
             run.data["thinking"] = "\n\n".join(dict.fromkeys(thinking))
-        run.data["lookups"] = list(
-            dict.fromkeys([*earlier, *run.data.get("lookups", [])])
+
+    @staticmethod
+    def _note_searches(run: Run, found: list[str]) -> None:
+        """Keep what the model looked up with tools of its provider."""
+        known = run.data.setdefault("lookups", [])
+        known += [note for note in dict.fromkeys(found) if note not in known]
+
+    # ---- sending ----
+
+    async def _hear_aside(self, event: AstrMessageEvent, run: Run, asking: Any) -> None:
+        """Send what the model says before it goes and looks something up."""
+        text = without_record(message_text(asking))
+        if not text:
+            return
+        # AstrBot delivers these words as well, alone or in front of the reply.
+        run.data.setdefault("asides", []).append("".join(text.split()))
+        slow = any(
+            call.function.name not in INSTANT_TOOLS for call in asking.tool_calls or ()
         )
-        run.data["opened"] = tool_lookups(run_context.messages)
+        if slow and await self._remark(event, run, text):
+            return
+        # Nobody read it, so the model must not believe that it was said.
+        content = asking.content
+        if isinstance(content, str):
+            asking.content = only_record(content) or None
+            return
+        for part in content:
+            if part.type == "text":
+                part.text = only_record(part.text)
+        asking.content = [p for p in content if p.type != "text" or p.text] or None
+
+    async def _remark(self, event: AstrMessageEvent, run: Run, text: str) -> bool:
+        """Say something before the reply, at most once.
+
+        The reply stays open: it can still be written again or given up.
+
+        Args:
+            event: The event that carries the reply.
+            run: The reply.
+            text: What the model said.
+
+        Returns:
+            Whether the chat got to see it.
+        """
+        if (
+            run.remarked
+            or run.cancelled
+            or not self.settings.remark
+            or self.muted_until(run.chat) > time.time()
+        ):
+            return False
+        reply = self._parse(run, text)
+        words = "" if reply.silent else without_pictures(reply.text)
+        reacted = await self._react(event, run, reply)
+        if not words:
+            return reacted
+        run.remarked = True
+        remark, *more = self._messages(run, words)
+        for message in more:
+            # One message, however it was written.
+            remark += [Plain(" "), *(p for p in message if not isinstance(p, Reply))]
+        flag = REMARK.set(True)
+        try:
+            await event.send(MessageChain(remark))
+        except Exception as error:
+            logger.warning(f"[{run.chat}] Could not send a remark: {error}")
+            return False
+        finally:
+            REMARK.reset(flag)
+        return True
+
+    def _without_asides(self, run: Run, chain: list[Any]) -> list[Any]:
+        """Leave out what the model said before it used tools.
+
+        By now that was sent, or it was not worth sending.
+        """
+        asides: list[str] = run.data.get("asides", [])
+        kept = []
+        for piece in chain:
+            words = without_record(piece.text) if isinstance(piece, Plain) else ""
+            words = "".join(words.split())
+            if words and asides and asides[0].startswith(words):
+                asides[0] = asides[0][len(words) :]
+                if not asides[0]:
+                    del asides[0]
+            else:
+                kept.append(piece)
+        return kept
 
     @filter.on_decorating_result(priority=350)
     async def compose(self, event: AstrMessageEvent):
-        """Check the finished reply and turn it into a QQ message.
+        """Check the finished reply and send it the way people write in QQ.
 
-        Runs before QQ 消息增强 (300 and 0), which splits the text and turns
-        "/表情名" into faces.
+        AstrBot sends the last message itself, and calls ``follow_up`` then.
 
         Args:
             event: The event that carries the reply.
@@ -1443,33 +1610,39 @@ class ReadTheRoom(Star):
         result = event.get_result()
         if run is None or result is None or not result.is_llm_result():
             return
+        if run.woken:
+            # AstrBot sends it to the chat, where _unasked takes over.
+            CURRENT_RUN.set(run)
+            return
+        chain = self._without_asides(run, result.chain)
+        # Whatever goes wrong from here on, nothing unchecked gets out.
+        result.chain = []
+        if not chain:
+            return
         pictures: list[Picture] = run.data.get("pictures", [])
         if run.data.get("end") == "error":
             logger.warning(f"[{run.chat}] No reply: {run.data.get('error')}")
             excuse = event.get_extra(PERSONA_ERROR_EXTRA)
-            excuse = excuse if run.called and not pictures else ""
-            result.chain = [Plain(excuse)] if excuse else []
+            chain = [Plain(excuse)] if excuse and run.called and not pictures else []
             if not pictures:
+                result.chain = chain
                 return
             # What somebody asked to see is there, only the words are missing.
         if self.muted_until(run.chat) > time.time():
             run.data["state"] = "muted"
-            result.chain = []
             return
         if 0 < len(pictures) <= TOGETHER:
             # Whoever asked may still add something meanwhile.
             await self._wait_for(run, pictures)
         if not self.loop_of(run.chat).may_send(run):
-            result.chain = []
             return
-        text = "".join(c.text for c in result.chain if isinstance(c, Plain))
-        others = [c for c in result.chain if not isinstance(c, Plain)]
+        text = "".join(piece.text for piece in chain if isinstance(piece, Plain))
+        others = [piece for piece in chain if not isinstance(piece, Plain)]
         reply = self._parse(run, text)
         run.data["reply"] = reply
         self._fix_captions(run, reply.fixes)
         if reply.silent:
             run.data.setdefault("state", "silent")
-            result.chain = []
             return
         if 0 < len(pictures) <= TOGETHER:
             reply.text = with_pictures(reply.text, [one.number for one in pictures])
@@ -1477,21 +1650,28 @@ class ReadTheRoom(Star):
             reply.text = without_pictures(reply.text)
         if pictures and not reply.text and not others:
             # Without words nothing else is sent that they could follow.
-            result.chain = []
             await self._send_folded(event, run)
             return
-        if not reply.text and (reply.sticker or reply.pokes) and not others:
-            result.chain = []
-            if not await self._send_extras(event, run, reply) and run.called:
+        done = await self._react(event, run, reply)
+        extras = reply.sticker or reply.pokes or reply.reactions
+        if extras and not reply.text and not others:
+            if not await self._send_extras(event, run, reply) and not done:
                 # Nothing fits the mood; being called still deserves a sign.
-                face = reply.sticker if reply.sticker in FACE_NAMES.values() else "汪汪"
-                result.chain = [Plain(f"/{face}")]
-            reply.sticker, reply.pokes = "", []
+                face = FACE_IDS.get(reply.sticker, FACE_IDS["汪汪"])
+                result.chain = [Face(id=face)] if run.called else []
             return
-        result.chain = [
-            *self._insert(self._chain(event, run, reply.text), pictures),
-            *others,
-        ]
+        messages = self._messages(run, reply.text) if reply.text else [[]]
+        messages[-1] += others
+        try:
+            for message, following in itertools.pairwise(messages):
+                await event.send(MessageChain(message))
+                await asyncio.sleep(typing_time(following))
+        except Exception as error:
+            logger.warning(f"[{run.chat}] Could not send a reply: {error}")
+            run.data["error"] = f"没发出去：{error}"
+            return
+        if not run.cancelled:
+            result.chain = messages[-1]
 
     def _parse(self, run: Run, text: str) -> ParsedReply:
         """Clean the model's text and apply the rules it tends to forget."""
@@ -1501,7 +1681,7 @@ class ReadTheRoom(Star):
             text,
             bot=settings.bot,
             names=name_index(view.members, view.log.labels),
-            features=self.features(run.chat),
+            features=run.data["features"],
             numbers={message.no for message in view.messages},
         )
         # Someone among those being answered took their message back.
@@ -1547,41 +1727,79 @@ class ReadTheRoom(Star):
             run.data.setdefault("fixed", []).append(fix.number)
             logger.info(f"[{run.chat}] Corrected the description of #{fix.number}")
 
-    def _chain(self, event: AstrMessageEvent, run: Run, text: str) -> list[Any]:
-        """Text with quotes and mentions as message components."""
+    def _messages(self, run: Run, text: str) -> list[list[Any]]:
+        """The messages a reply is sent as, made of AstrBot's components."""
         last = next((t for t in reversed(run.targets) if not t.recalled), None)
         passed = len(self.store.newer(run.chat, last)) if last is not None else 0
         people = {target.uid for target in run.targets}
+        private = ":FriendMessage:" in run.chat
         quote = passed >= QUOTE_AFTER or (run.called and len(people) > 1)
-        target_mid = last.mid if last is not None else ""
+        quote = quote and last is not None and not private
+        pictures = {one.number: one for one in run.data.get("pictures", [])}
 
         def find(number: int) -> str:
             found = self.store.by_no(run.chat, number)
             return found.mid if found is not None and not found.recalled else ""
 
-        private = event.is_private_chat()
-        pieces = split_quotes(
-            text,
-            find,
-            default=target_mid if quote and not private else "",
-        )
-        chain: list[Any] = []
-        for index, (mid, piece) in enumerate(pieces):
-            if mid:
-                chain.append(Reply(id=mid))
-            ending = SPLIT if index < len(pieces) - 1 else ""
-            for number, words in enumerate(
-                re.split(r"\[@(\d{5,12})\] ?", piece + ending)
-            ):
-                if number % 2 and not private:
-                    chain.append(At(qq=words))
-                elif number % 2 == 0 and words:
-                    chain.append(Plain(words))
-        return chain
+        messages = []
+        for mid, piece in split_quotes(text, find, default=last.mid if quote else ""):
+            message: list[Any] = [Reply(id=mid)] if mid else []
+            for kind, content in take_apart(piece):
+                if kind == "text":
+                    message.append(Plain(content))
+                elif kind == "face":
+                    message.append(Face(id=int(content)))
+                elif kind == "picture":
+                    picture = pictures[int(content)]
+                    data = self._finished(picture)
+                    # The numbers are still worth something without the picture.
+                    message.append(
+                        Image.fromBytes(data)
+                        if data
+                        else Plain(f"\n（图没画成）{picture.facts}\n")
+                    )
+                elif not private:
+                    message.append(At(qq=content))
+            messages.append(message)
+        return messages
+
+    async def _unasked(
+        self, chat: str, message: MessageChain
+    ) -> AsyncIterator[MessageChain]:
+        """Write what the model sends by itself the way a reply is written.
+
+        That is what a scheduled task says, or what goes out with a file.
+
+        Args:
+            chat: Where it goes.
+            message: What AstrBot was about to send there.
+
+        Yields:
+            The messages to send instead.
+        """
+        run = CURRENT_RUN.get()
+        if run is None or not self.in_scope(chat):
+            yield message
+            return
+        if run.chat != chat or "view" not in run.data:
+            run = self._errand(chat)
+        messages: list[list[Any]] = [[]]
+        for piece in message.chain:
+            if not isinstance(piece, Plain):
+                messages[-1].append(piece)
+            elif words := without_pictures(self._parse(run, piece.text).text):
+                first, *more = self._messages(run, words)
+                messages[-1] += first
+                messages += more
+        messages = [one for one in messages if one]
+        for index, one in enumerate(messages):
+            if index:
+                await asyncio.sleep(typing_time(one))
+            yield MessageChain(one)
 
     @filter.after_message_sent()
     async def follow_up(self, event: AstrMessageEvent):
-        """Send the sticker and pokes of a reply, and follow /reset and /new.
+        """Send what comes after the words of a reply, and follow /reset and /new.
 
         Args:
             event: The event whose result was sent.
@@ -1624,28 +1842,6 @@ class ReadTheRoom(Star):
             return None
         return done.result()
 
-    def _insert(self, chain: list[Any], pictures: list[Picture]) -> list[Any]:
-        """Put the pictures of a reply where its text says they go."""
-        numbered = {one.number: one for one in pictures}
-        result: list[Any] = []
-        for piece in chain:
-            if not isinstance(piece, Plain) or not pictures:
-                result.append(piece)
-                continue
-            for index, words in enumerate(re.split(r"\[图(\d+)\]", piece.text)):
-                if index % 2 == 0:
-                    result += [Plain(words)] if words else []
-                    continue
-                picture = numbered[int(words)]
-                data = self._finished(picture)
-                # The numbers are still worth something without the picture.
-                result.append(
-                    Image.fromBytes(data)
-                    if data
-                    else Plain(f"\n（图没画成）{picture.facts}\n")
-                )
-        return result
-
     async def _send_folded(self, event: AstrMessageEvent, run: Run) -> None:
         """Send many pictures as one merged forward."""
         pictures: list[Picture] = run.data.pop("pictures")
@@ -1678,6 +1874,34 @@ class ReadTheRoom(Star):
                 for text, data in ready[at : at + TOGETHER]:
                     chain += [Plain(text), Image.fromBytes(data)]
                 await event.send(MessageChain(chain))
+
+    async def _react(
+        self, event: AstrMessageEvent, run: Run, reply: ParsedReply
+    ) -> bool:
+        """Put the reactions of a reply below the messages they are for.
+
+        Returns:
+            Whether any of them worked.
+        """
+        done = False
+        for number, code in reply.reactions:
+            if number:
+                message = self.store.by_no(run.chat, number)
+            else:
+                message = next(
+                    (t for t in reversed(run.targets) if not t.recalled), None
+                )
+            if message is None or not message.mid or message.recalled:
+                continue
+            try:
+                await qq.react(event.bot, message.mid, code)
+            except Exception as error:
+                logger.warning(f"[{run.chat}] Could not react to a message: {error}")
+                continue
+            self.store.react(run.chat, message.mid, "", code)
+            run.data.setdefault("reacted", []).append((message.no, code))
+            done = True
+        return done
 
     async def _send_extras(
         self, event: AstrMessageEvent, run: Run, reply: ParsedReply
@@ -1734,12 +1958,21 @@ class ReadTheRoom(Star):
         recent = [path, *self._recent_stickers(chat)][:10]
         self.store.set_meta(f"stickers:{chat}", "\n".join(recent))
 
-    def _silence_errors(self, event: AstrMessageEvent, run: Run) -> None:
-        """Keep AstrBot's error reports out of the group."""
+    def _guard_sends(self, event: AstrMessageEvent, run: Run) -> None:
+        """Look at everything that is sent while a reply is being written.
+
+        Nothing of a reply that was given up goes out any more, and neither do
+        AstrBot's error reports.
+        """
         original = event.send
 
         async def send(message: MessageChain) -> None:
+            if run.cancelled:
+                return
             text = message.get_plain_text()
+            if message.type == COMMENTARY:
+                await self._remark(event, run, text)
+                return
             excuse = event.get_extra(PERSONA_ERROR_EXTRA)
             if text.startswith(ERROR_TEXTS) or text == event.get_extra(ERROR_EXTRA):
                 run.data["error"] = text[:500]
@@ -1777,6 +2010,8 @@ class ReadTheRoom(Star):
             state = "sent"
         elif run.data.get("poked"):
             state = "poked"
+        elif run.data.get("reacted"):
+            state = "reacted"
         elif run.data.get("state"):
             state = run.data["state"]
         elif event.is_stopped() or event.get_extra("agent_user_aborted"):
@@ -1797,13 +2032,23 @@ class ReadTheRoom(Star):
         if run.data.get("stats"):
             self._count("reply", run.data["stats"])
         output = reply.text.replace(SPLIT, "\n") if reply is not None else ""
-        if sent:
-            view = make_view(self.store, run.chat, self.settings_of(run.chat).bot, sent)
-            output = "\n".join(view.log.body(message) for message in sent)
-        elif state == "poked":
-            known = self.store.members(run.chat, run.data["poked"])
-            whom = "、".join(m["call"] or clean_name(m["name"]) for m in known)
-            output = f"（戳了戳{whom}）"
+        remark: list[Message] = run.data.get("remark", [])
+        view = make_view(
+            self.store,
+            run.chat,
+            self.settings_of(run.chat).bot,
+            [*remark, *sent],
+        )
+        if remark:
+            stats["remark"] = round(run.data["remark_at"] - run.first_seen, 1)
+        poked = self.store.members(run.chat, run.data.get("poked", []))
+        did = [f"（戳了戳{m['call'] or clean_name(m['name'])}）" for m in poked]
+        did += [
+            f"（给 #{number} 贴了 {reaction_label(code)}）"
+            for number, code in run.data.get("reacted", [])
+        ]
+        if sent or did:
+            output = "\n".join([*map(view.log.body, sent), *did])
         try:
             self.store.update_decision(
                 run.decision.log,
@@ -1812,6 +2057,7 @@ class ReadTheRoom(Star):
                 stats=stats,
                 detail={
                     "raw": run.data.get("raw", ""),
+                    "remark": "\n".join(map(view.log.body, remark)),
                     "thinking": run.data.get("thinking", ""),
                     "error": run.data.get("error", ""),
                     "lookups": run.data.get("lookups", []),
@@ -1845,10 +2091,11 @@ class ReadTheRoom(Star):
         qq.mark_forwarded(parts, self.store.get_meta(f"me:{chat}"))
         run = CURRENT_RUN.get()
         run = run if run is not None and run.chat == chat else None
+        before = REMARK.get()
         note = ""
-        if run is not None and not run.data.get("sent"):
-            looked = (*run.data.get("lookups", []), *run.data.get("opened", []))
-            note = note_text([*looked, *run.data.get("looked", [])])
+        if run is not None and not before and not run.data.get("sent"):
+            found = run.data.get("lookups", [])
+            note = note_text([*found, *tool_notes(run.data.get("calls", []))])
         message = Message(
             chat=chat,
             uid="",
@@ -1873,7 +2120,10 @@ class ReadTheRoom(Star):
             part["hint"] = caption or part.get("hint") or ""
             pictures.append((part, data, caption))
         self.store.add(message)
-        if run is not None:
+        if run is not None and before:
+            run.data.setdefault("remark", []).append(message)
+            run.data.setdefault("remark_at", time.monotonic())
+        elif run is not None:
             run.data.setdefault("sent", []).append(message)
             run.data.setdefault("sent_at", time.monotonic())
             self.loop_of(chat).answered(run)
@@ -2158,7 +2408,7 @@ class ReadTheRoom(Star):
             return answer.text
         if run is not None:
             run.data.setdefault("seen", []).extend(answer.seen)
-            run.data.setdefault("looked", []).append(looked)
+            run.data["calls"][-1]["note"] = looked
         return CallToolResult(
             content=[
                 TextContent(type="text", text=answer.text),
@@ -2240,7 +2490,7 @@ class ReadTheRoom(Star):
             said = "\n".join(f"{one.name}：{one.facts}" for one in pictures)
             return prompts.REPORT_WORDS.format(pictures=said)
         self.store.set_meta(f"report:{chat}", pictures[-1].data["style"])
-        if run is None:
+        if run is None or run.woken:
             return await self._draw_files(chat, pictures)
         for picture in pictures:
             made.append(picture)
@@ -2398,6 +2648,12 @@ def tokens(response: LLMResponse) -> dict[str, int]:
         "cached": usage.input_cached,
         "output": usage.output,
     }
+
+
+def typing_time(message: list[Any]) -> float:
+    """How long somebody would type at a message, in seconds."""
+    chars = sum(len(piece.text) for piece in message if isinstance(piece, Plain))
+    return min(TYPING_MAX, TYPING_START + TYPING_CHAR * chars)
 
 
 def message_text(message: Any) -> str:

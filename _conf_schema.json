@@ -7,7 +7,7 @@
         "type": "list",
         "description": "接管的群",
         "default": [],
-        "hint": "填群号。留空就是所有群。"
+        "hint": "填群号。它会看着这些群聊天，自己插话，别的群不管。一个都没填时，哪个群都只在被叫到时回。"
       },
       "private": {
         "type": "bool",
@@ -111,6 +111,12 @@
         "description": "对方补充了就重写",
         "default": true,
         "hint": "回复还没发出去时，对方又说了话，就丢掉写好的，连新的一起看完再回。每条回复最多重写一次。"
+      },
+      "remark": {
+        "type": "bool",
+        "description": "查东西前先说一句",
+        "default": true,
+        "hint": "要上网查、翻以前的记录才能回答时，先单独发一句「我去翻翻」，查完再回。关掉就只发最后的回复。"
       }
     }
   },
@@ -163,6 +169,12 @@
         "description": "小黄脸不连着用",
         "default": true,
         "hint": "一条回复最多一个 QQ 表情；上一条带了，这一条就不带。"
+      },
+      "reactions": {
+        "type": "bool",
+        "description": "贴表情",
+        "default": true,
+        "hint": "在群里某条消息下面贴一个小表情，可以只贴不说话。关掉以后，别人贴了什么它照样看得到。"
       },
       "pokes": {
         "type": "bool",

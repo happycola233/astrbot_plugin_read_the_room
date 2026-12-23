@@ -1,6 +1,6 @@
-"""QQ face IDs mapped to their names.
+"""QQ's small faces and the reactions people put below messages.
 
-Generated from Koishi QFace (MIT License, see LICENSE-QFace):
+``FACE_NAMES`` is generated from Koishi QFace (MIT License, see LICENSE-QFace):
 https://koishi.js.org/QFace/assets/qq_emoji/_index.json
 """
 
@@ -348,3 +348,41 @@ FACE_NAMES: dict[int, str] = {
     511: "朵莉亚",
     515: "王者再战",
 }
+FACE_IDS = {name: number for number, name in FACE_NAMES.items()}
+
+# What QQ lets people put below a message, as its open platform lists it:
+# https://bot.q.qq.com/wiki/develop/api-v2/openapi/emoji/model.html
+REACTION_FACES = """
+4 5 8 9 10 12 14 16 21 23 24 25 26 27 28 29 30 32 33 34 38 39 41 42 43 49 53
+60 63 66 74 75 76 78 79 85 89 96 97 98 99 100 101 102 103 104 106 109 111
+116 118 120 122 123 124 125 129 144 147 171 173 174 175 176 179 180 181 182
+183 201 203 212 214 219 222 227 232 240 243 246 262 264 265 266 267 268 269
+270 271 272 273 277 278 281 282 284 285 287 289 290 293 294 297 298 299 305
+306 307 314 315 318 319 320 322 324 326
+"""
+REACTION_EMOJI = (
+    "☀☕☺✨❌❔🌹🍉🍎🍓🍜🍞🍧🍺🍻🎉🐛🐮🐳🐵👊👌👍👏👙👦👨💓💝💤💦💨💪📫🔥"
+    "😁😂😄😊😌😏😒😓😔😘😚😜😝😭😰😳"
+)
+# Two that only exist as reactions.
+_REACTION_NAMES = {**FACE_NAMES, 246: "加油抱抱", 315: "加油"}
+_REACTION_CODES = {
+    _REACTION_NAMES[int(number)]: number for number in REACTION_FACES.split()
+} | {emoji: str(ord(emoji)) for emoji in REACTION_EMOJI}
+
+
+def reaction_code(name: str) -> str:
+    """What QQ calls a reaction, or an empty string when it has no such one.
+
+    Args:
+        name: The name of a small face, or an emoji.
+    """
+    # Emoji may carry an invisible mark that asks for the coloured picture.
+    return _REACTION_CODES.get(name.strip().lstrip("/").rstrip("\ufe0f"), "")
+
+
+def reaction_label(code: str) -> str:
+    """A reaction as text: ``/赞`` for a small face, otherwise the emoji."""
+    number = int(code)
+    name = _REACTION_NAMES.get(number)
+    return f"/{name}" if name else chr(number)

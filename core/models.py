@@ -53,6 +53,9 @@ class Message:
     hidden: bool = False
     # For the bot's own messages: what it looked up, or who sent it.
     note: str = ""
+    # What people put below it, in that order: {"code": "76", "uids": ["123"]}.
+    # The bot is in there with an empty QQ number, like in ``uid``.
+    reactions: list[dict[str, Any]] = field(default_factory=list)
     # Running number within the chat, shown to the models as "#no".
     no: int = 0
     id: int = 0
@@ -134,5 +137,8 @@ class Reply:
     sticker: str = ""
     # QQ numbers of the people to poke.
     pokes: list[str] = field(default_factory=list)
+    # What to put below which message: its number, 0 for the one that is being
+    # answered, and what QQ calls the reaction.
+    reactions: list[tuple[int, str]] = field(default_factory=list)
     silent: bool = False
     fixes: list[Fix] = field(default_factory=list)

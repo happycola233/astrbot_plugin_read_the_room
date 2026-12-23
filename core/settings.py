@@ -84,12 +84,14 @@ class Settings:
     quiet_wait: int = 12
     called_wait: int = 3
     redo: bool = True
+    remark: bool = True
     max_messages: int = 300
     max_hours: int = 24
     photos: int = 3
     look: bool = True
     stickers: int = 35
     limit_faces: bool = True
+    reactions: bool = True
     pokes: bool = True
     recall: bool = True
     report: bool = True

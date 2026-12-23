@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from astrbot.api import logger
@@ -15,6 +15,7 @@ from .core.segments import forward_items, parse_segments
 
 ORIGINAL = "_read_the_room_original"
 NAME_TIMEOUT = 5
+# For pokes and reactions.
 POKE_TIMEOUT = 10
 SEND_ACTIONS = {
     "send_group_msg",
@@ -93,6 +94,23 @@ async def poke(bot: Any, chat: str, uid: str) -> None:
         call = bot.call_action("group_poke", group_id=int(target), user_id=int(uid))
     else:
         call = bot.call_action("friend_poke", user_id=int(uid))
+    await asyncio.wait_for(call, POKE_TIMEOUT)
+
+
+async def react(bot: Any, mid: str, code: str) -> None:
+    """Put a small face or an emoji below a message.
+
+    Args:
+        bot: The QQ connection.
+        mid: Platform ID of the message.
+        code: What QQ calls the reaction.
+
+    Raises:
+        Exception: When QQ refuses or does not answer.
+    """
+    call = bot.call_action(
+        "set_msg_emoji_like", message_id=int(mid), emoji_id=code, set=True
+    )
     await asyncio.wait_for(call, POKE_TIMEOUT)
 
 
@@ -275,3 +293,37 @@ class SendRecorder:
             if original is not None:
                 bot.call_action = original
         self.bots.clear()
+
+
+class SessionSender:
+    """Rewrites what is sent to a chat without answering a message there.
+
+    Scheduled tasks and AstrBot's tool for sending files use
+    ``send_by_session``, which none of its hooks shows.
+
+    Args:
+        rewrite: Gets the chat and the message, and yields what to send
+            instead, one message after the other.
+    """
+
+    def __init__(self, rewrite: Callable[[str, Any], AsyncIterator[Any]]):
+        self.rewrite = rewrite
+        self.platforms: list[Any] = []
+
+    def attach(self, platform: Any) -> None:
+        """Take over a platform; does nothing when that already happened."""
+        if any(known is platform for known in self.platforms):
+            return
+
+        async def send_by_session(session: Any, message: Any) -> None:
+            async for part in self.rewrite(str(session), message):
+                await type(platform).send_by_session(platform, session, part)
+
+        platform.send_by_session = send_by_session
+        self.platforms.append(platform)
+
+    def detach(self) -> None:
+        """Let the platforms send by themselves again."""
+        for platform in self.platforms:
+            vars(platform).pop("send_by_session", None)
+        self.platforms.clear()

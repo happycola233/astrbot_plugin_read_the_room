@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .faces import reaction_label
 from .models import Message, Part
 from .people import clean_name
 
@@ -21,6 +22,8 @@ FORWARD_CHARS = 2400
 FORWARD_SHORT = 700
 FORWARD_LINE = 300
 QUOTE_CHARS = 40
+# So many people are named who put the same reaction below a message.
+REACTING = 3
 
 
 def use_zone(name: str) -> None:
@@ -125,6 +128,19 @@ class Log:
         count = int(part.get("count") or 1)
         times = f"，连着 {count} 下" if count > 1 else ""
         return f"（{part.get('action')}{whom}{part.get('suffix')}{times}）"
+
+    def reactions(self, message: Message) -> str:
+        """Who put what below a message: ``星屿、你贴了 /赞；鹿鸣贴了 👍``."""
+        said = []
+        for one in message.reactions:
+            uids = one["uids"]
+            names = ["你" if not uid else self.labels.get(uid, "") for uid in uids]
+            names = [name for name in names if name][:REACTING]
+            who = "、".join(names) or "有人"
+            if names and len(uids) > len(names):
+                who += f"等 {len(uids)} 人"
+            said.append(f"{who}贴了 {reaction_label(one['code'])}")
+        return "；".join(said)
 
     def forward(self, part: Part, room: int) -> str:
         """The messages inside a merged forward, one per line.
@@ -260,8 +276,9 @@ class Log:
         elif message.reply_to:
             head += " 回复了一条更早的消息"
         line = f"{head}：{self.body(message, quoted, limit=limit)}"
-        if message.note:
-            line += f"\n    （{message.note}）"
+        for below in (message.note, self.reactions(message)):
+            if below:
+                line += f"\n    （{below}）"
         return line
 
     def lines(

@@ -7,7 +7,7 @@ from collections.abc import Callable, Container, Iterable, Sequence
 from dataclasses import dataclass
 
 from . import prompts
-from .faces import FACE_NAMES
+from .faces import FACE_IDS, reaction_code
 from .models import Attached, Decision, Fix, Message, Reply
 from .render import Log, day_label, local_time
 
@@ -31,6 +31,10 @@ LOG_POKE_PATTERN = re.compile(
     re.M,
 )
 MAX_POKES = 2
+REACTION_PATTERN = re.compile(
+    r"\s*[\[【]\s*贴表情\s*(?:#\s*(\d+))?\s*[:：]\s*([^\[\]【】\n]{1,20}?)\s*[\]】]\s*"
+)
+MAX_REACTIONS = 2
 SPLIT = "[分段]"
 SPLIT_PATTERN = re.compile(r"\s*[\[【]\s*分段\s*[\]】]\s*")
 QUOTE_PATTERN = re.compile(
@@ -58,12 +62,15 @@ LOG_NOTE_PATTERN = re.compile(
 PICTURE_PATTERN = re.compile(
     r"\s*[\[【]\s*图\s*(\d{1,2})(?:\s*[：:，,][^\[\]【】\n]{0,40})?\s*[\]】]\s*"
 )
-# A small QQ face, written the way QQ 消息增强 understands it.
+# A small QQ face: "/赞", but not "/赞说得好".
 FACE_PATTERN = re.compile(
     r"(?<![/:])/("
-    + "|".join(sorted(map(re.escape, set(FACE_NAMES.values())), key=len, reverse=True))
+    + "|".join(sorted(map(re.escape, FACE_IDS), key=len, reverse=True))
     + r")(?!\w)"
 )
+# Faces such as "/OK" and "/doge" also occur in paths: "src/doge".
+PATH_PATTERN = re.compile(r"[A-Za-z0-9_]/[A-Za-z0-9+]")
+MARK_PATTERN = re.compile(r"\[@(\d{5,12})\] ?|\[图(\d+)\]")
 # A stray tag on a line of its own. Inside a sentence or in code it is meant.
 LINE_BREAK_PATTERN = re.compile(
     r"\n[ \t]*(?:</br>|\n[ \t]*<br ?/?>)[ \t]*(?=\n|$|[\[【])"
@@ -71,15 +78,19 @@ LINE_BREAK_PATTERN = re.compile(
 URL_PATTERN = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 # Blank lines in a short chat reply mean separate messages.
 SHORT_REPLY_CHARS = 200
+# A longer answer is sent in one piece, except for a short line around it.
+LONG_ANSWER_CHARS = 300
+SHORT_LINE_CHARS = 40
 
 
 @dataclass(slots=True)
 class Features:
     """What the bot can do in its replies besides plain text."""
 
-    split: bool = True
-    at: bool = True
+    # Saying something before it goes and looks something up.
+    remark: bool = True
     sticker: bool = True
+    react: bool = True
     poke: bool = True
     # Looking at pictures from the log by itself.
     look: bool = True
@@ -87,15 +98,20 @@ class Features:
 
 def writing_format(features: Features) -> str:
     """The markers a reply may use, depending on what is installed."""
-    lines = [prompts.WRITING_HEAD, prompts.WRITING_QUOTE]
-    if features.split:
-        lines.insert(1, prompts.WRITING_SPLIT)
-    if features.at:
-        lines.append(prompts.WRITING_AT)
+    lines = [
+        prompts.WRITING_HEAD,
+        prompts.WRITING_SPLIT,
+        prompts.WRITING_QUOTE,
+        prompts.WRITING_AT,
+    ]
     if features.sticker:
         lines.append(prompts.WRITING_STICKER)
+    if features.react:
+        lines.append(prompts.WRITING_REACTION)
     if features.poke:
         lines.append(prompts.WRITING_POKE)
+    if features.remark:
+        lines.append(prompts.WRITING_REMARK)
     return "\n".join(lines)
 
 
@@ -228,10 +244,17 @@ def parse_reply(
         for number, place, words in FIX_PATTERN.findall(text)
     ]
     text = BROKEN_FIX_PATTERN.sub("", FIX_PATTERN.sub("", text)).strip()
+    reactions = [
+        (int(number or 0), code)
+        for number, name in REACTION_PATTERN.findall(text)
+        if features.react and (code := reaction_code(name))
+    ]
+    reactions = list(dict.fromkeys(reactions))[:MAX_REACTIONS]
+    text = REACTION_PATTERN.sub(" ", text).strip()
     if SILENT_PATTERN.search(text):
         rest = SILENT_PATTERN.sub("", text)
         if len(re.sub(r"[\W_]+", "", rest)) < 4 or SILENT_PATTERN.match(text):
-            return Reply(silent=True, fixes=fixes)
+            return Reply(silent=not reactions, reactions=reactions, fixes=fixes)
         text = rest
     text = LINE_BREAK_PATTERN.sub("", text)
     text = LOG_HEAD_PATTERN.sub("", text)
@@ -269,27 +292,24 @@ def parse_reply(
 
     def mention(match: re.Match) -> str:
         name = match.group(1)
-        uid = number_of(name)
-        if uid and features.at:
+        if uid := number_of(name):
             return f"[@{uid}]"
         return f"@{name} " if not name.isdigit() else ""
 
     text = AT_PATTERN.sub(mention, text)
-    if features.at:
-        # Models also write "@名字" the way it looks in the log.
-        for label in sorted(names, key=len, reverse=True):
-            if f"@{label}" in text:
-                text = re.sub(
-                    rf"(?<![\w\[])@{re.escape(label)}(?!\w)", f"[@{names[label]}]", text
-                )
+    # Models also write "@名字" the way it looks in the log.
+    for label in sorted(names, key=len, reverse=True):
+        if f"@{label}" in text:
+            text = re.sub(
+                rf"(?<![\w\[])@{re.escape(label)}(?!\w)", f"[@{names[label]}]", text
+            )
     text = SPLIT_PATTERN.sub(SPLIT, text)
     if len(text) <= SHORT_REPLY_CHARS:
         text = re.sub(r"\s*\n\s*\n\s*", SPLIT, text)
-    if not features.split:
-        text = text.replace(SPLIT, "\n")
     pieces = []
+    quoted = called = ""
     for piece in text.split(SPLIT):
-        piece, quoted = piece.strip(), ""
+        piece = piece.strip()
         while lead := QUOTE_PATTERN.match(piece) or BARE_QUOTE_PATTERN.match(piece):
             if lead.re is BARE_QUOTE_PATTERN and int(lead.group(1)) not in numbers:
                 break
@@ -299,24 +319,88 @@ def parse_reply(
             lambda match: "前面" if int(match.group(1)) in numbers else match.group(0),
             body,
         ).strip()
-        if body:
-            pieces.append(f"[#{quoted}]{body}" if quoted else body)
+        if not MARK_PATTERN.sub("", body).strip():
+            # Nobody sends a quote or an @ alone; it belongs to what follows.
+            called += body
+            continue
+        pieces.append((f"[#{quoted}]" if quoted else "") + called + body)
+        quoted = called = ""
+    if called:
+        pieces = [*pieces[:-1], "".join(pieces[-1:]) + called]
     return Reply(
         text=SPLIT.join(pieces),
         sticker=stickers[0] if stickers and features.sticker else "",
         pokes=list(dict.fromkeys(pokes))[:MAX_POKES],
+        reactions=reactions,
         fixes=fixes,
     )
 
 
 def find_faces(text: str) -> list[re.Match]:
-    """QQ faces in a text, leaving out slashes inside links."""
+    """QQ faces in a text, leaving out slashes inside links and paths."""
     links = [match.span() for match in URL_PATTERN.finditer(text)]
     return [
         match
         for match in FACE_PATTERN.finditer(text)
-        if not any(start <= match.start() < end for start, end in links)
+        if not PATH_PATTERN.match(text, max(0, match.start() - 1))
+        and not any(start <= match.start() < end for start, end in links)
     ]
+
+
+def take_apart(text: str) -> list[tuple[str, str]]:
+    """What one message of a reply consists of, in order.
+
+    Args:
+        text: The message with ``[@QQ号]``, ``[图n]`` and ``/表情名`` in it.
+
+    Returns:
+        Kind and content: ``text``, ``at`` with a QQ number, ``face`` with its
+        ID, and ``picture`` with its number.
+    """
+    marks = [
+        (match, "at" if match[1] else "picture", match[1] or match[2])
+        for match in MARK_PATTERN.finditer(text)
+    ]
+    marks += [(match, "face", str(FACE_IDS[match[1]])) for match in find_faces(text)]
+    result, cursor = [], 0
+    for match, kind, content in sorted(marks, key=lambda mark: mark[0].start()):
+        if match.start() > cursor:
+            result.append(("text", text[cursor : match.start()]))
+        result.append((kind, content))
+        cursor = match.end()
+    if cursor < len(text):
+        result.append(("text", text[cursor:]))
+    return result
+
+
+def cut(text: str) -> list[str]:
+    """Cut a reply into the messages it is sent as.
+
+    Nobody wants to read a long answer in slices, so it stays in one piece.
+    Only a short line before or after it is sent on its own. So is the answer
+    to somebody else, which begins with a quote of its own.
+
+    Args:
+        text: Reply text with ``[分段]`` and ``[#n]`` markers.
+
+    Returns:
+        The text of every message, still with its quote marker.
+    """
+    answers: list[list[str]] = []
+    for piece in text.split(SPLIT):
+        if not answers or QUOTE_PATTERN.match(piece):
+            answers.append([])
+        answers[-1].append(piece)
+    result: list[str] = []
+    for pieces in answers:
+        if sum(map(len, pieces)) > LONG_ANSWER_CHARS:
+            first = len(QUOTE_PATTERN.sub("", pieces[0])) <= SHORT_LINE_CHARS
+            start = 1 if first and len(pieces) > 1 else 0
+            last = len(pieces[-1]) <= SHORT_LINE_CHARS
+            end = len(pieces) - 1 if last and len(pieces) - start > 1 else len(pieces)
+            pieces = [*pieces[:start], "\n".join(pieces[start:end]), *pieces[end:]]
+        result += pieces
+    return result
 
 
 def limit_faces(text: str, previous: str) -> str:
@@ -357,19 +441,19 @@ def limit_faces(text: str, previous: str) -> str:
 def split_quotes(
     text: str, find: Callable[[int], str], default: str = ""
 ) -> list[tuple[str, str]]:
-    """Resolve the quote marker of every part of a reply.
+    """Cut a reply into its messages and resolve the quote marker of each.
 
     Args:
         text: Reply text with ``[分段]`` and ``[#n]`` markers.
         find: Platform message ID for a running number, or an empty string.
-        default: Message ID quoted by the first part when it has no marker.
+        default: Message ID quoted by the first message when it has no marker.
 
     Returns:
-        (quoted message ID or empty, part text) for every part.
+        (quoted message ID or empty, text) for every message.
     """
     result = []
     previous = ""
-    for index, piece in enumerate(text.split(SPLIT)):
+    for index, piece in enumerate(cut(text)):
         lead = QUOTE_PATTERN.match(piece)
         mid = find(int(lead.group(1))) if lead else ""
         if not mid and index == 0:

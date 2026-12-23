@@ -112,6 +112,9 @@ MIGRATIONS = (
     """
     ALTER TABLE images ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;
     """,
+    """
+    ALTER TABLE messages ADD COLUMN reactions TEXT NOT NULL DEFAULT '[]';
+    """,
 )
 MAX_NAMES = 5
 # Who last wrote the description of a picture, if not the vision model.
@@ -198,6 +201,7 @@ class Store:
             recalled_by=row["recalled_by"],
             hidden=bool(row["hidden"]),
             note=row["note"],
+            reactions=json.loads(row["reactions"]),
             no=row["no"],
             id=row["id"],
         )
@@ -334,6 +338,36 @@ class Store:
             self.db.executemany(
                 "UPDATE messages SET note=? WHERE id=?",
                 [(note, message.id) for message in messages],
+            )
+
+    def react(self, chat: str, mid: str, uid: str, code: str, on: bool = True) -> None:
+        """Note what somebody put below a message, or took away again.
+
+        Args:
+            chat: Chat ID.
+            mid: Platform message ID; an unknown one is ignored.
+            uid: Who did it, empty for the bot.
+            code: What QQ calls the reaction.
+            on: Whether it was put there.
+        """
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT id, reactions FROM messages WHERE chat=? AND mid=?", (chat, mid)
+            ).fetchone()
+            if row is None:
+                return
+            reactions = json.loads(row["reactions"])
+            same = next((one for one in reactions if one["code"] == code), None)
+            if same is None:
+                same = {"code": code, "uids": []}
+                reactions.append(same)
+            same["uids"] = [other for other in same["uids"] if other != uid]
+            if on:
+                same["uids"].append(uid)
+            reactions = [one for one in reactions if one["uids"]]
+            self.db.execute(
+                "UPDATE messages SET reactions=? WHERE id=?",
+                (json.dumps(reactions, ensure_ascii=False), row["id"]),
             )
 
     def recall(

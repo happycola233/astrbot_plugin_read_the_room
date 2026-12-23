@@ -39,6 +39,21 @@ def test_withdrawn_message_keeps_its_content_and_first_time():
     assert store.recall(CHAT, "unknown") is None
 
 
+def test_reactions_can_be_taken_away_again():
+    store = chat_with(message(WANG, "在吗", mid="a"))
+    for uid, code, on in (
+        (LI, "76", True),
+        (LI, "76", True),
+        ("", "76", True),
+        (HUA, "66", True),
+        (HUA, "66", False),
+        (LI, "76", False),
+    ):
+        store.react(CHAT, "a", uid, code, on)
+    store.react(CHAT, "unknown", LI, "76")
+    assert store.by_mid(CHAT, "a").reactions == [{"code": "76", "uids": [""]}]
+
+
 def test_models_see_withdrawn_messages_but_not_ignored_people():
     store = chat_with(
         message(WANG, "撤回的", mid="a"), message(LI, "广告", hidden=True)

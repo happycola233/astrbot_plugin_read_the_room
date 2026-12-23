@@ -4,14 +4,15 @@ import json
 
 import pytest
 from astrbot_plugin_read_the_room.core import memory
-from astrbot_plugin_read_the_room.core.context import load_view
+from astrbot_plugin_read_the_room.core.context import load_view, make_view
 from astrbot_plugin_read_the_room.core.gate import is_trivial, parse_gate
 from astrbot_plugin_read_the_room.core.models import Message
 from astrbot_plugin_read_the_room.core.people import identify
 from astrbot_plugin_read_the_room.core.records import (
+    after_searching,
     lookups,
     note_text,
-    tool_lookups,
+    tool_notes,
 )
 from astrbot_plugin_read_the_room.core.render import Log
 from astrbot_plugin_read_the_room.core.segments import forward_items, parse_segments
@@ -19,7 +20,7 @@ from astrbot_plugin_read_the_room.core.settings import SCHEMA, Settings
 from astrbot_plugin_read_the_room.core.vision import clean_caption, parse_vision
 from astrbot_plugin_read_the_room.qq import poke_part
 
-from .helpers import CHAT, LI, WANG, chat_with, message
+from .helpers import CHAT, HUA, LI, WANG, chat_with, message
 
 
 def test_gate_answer_must_point_at_a_new_message():
@@ -232,26 +233,56 @@ def test_broken_settings_fall_back_instead_of_crashing():
             assert "default" in item and "description" in item, key
 
 
-def test_pages_opened_with_a_function_tool_are_noted():
-    def call(number, name, **arguments):
-        function = {"name": name, "arguments": json.dumps(arguments)}
-        return {"id": f"c{number}", "function": function}
+def test_every_tool_leaves_a_note_whoever_made_it():
+    def call(name, result="", **arguments):
+        return {"name": name, "args": arguments, "result": result}
 
-    calls = [
-        call(1, "read_web_page", url="https://example.com/a"),
-        call(2, "read_web_page", url="https://example.com/b"),
-        call(3, "search_chat", keywords="云朵"),
-    ]
-    found = tool_lookups(
+    found = tool_notes(
         [
-            {"role": "assistant", "content": None, "tool_calls": calls},
-            {"role": "tool", "tool_call_id": "c1", "content": "《甲》 正文"},
-            {"role": "tool", "tool_call_id": "c2", "content": "没打开：网站返回了 403"},
-            {"role": "tool", "tool_call_id": "c3", "content": "没找到"},
+            call("read_web_page", "《甲》 正文", url="https://example.com/a"),
+            call(
+                "read_web_page", "没打开：网站返回了 403", url="https://example.com/b"
+            ),
+            call("web_search_tavily", "error: no key", query="天气"),
+            call("search_chat", "没找到", keywords="云朵", person="青柠", page=1),
+            call("add_reminder", "ok", text="明天八点", every=0),
+            call("add_reminder", "error: 时间不对", text="昨天"),
         ]
     )
-    assert found == ["看了 https://example.com/a", "没打开 https://example.com/b"]
+    assert found == [
+        "看了 https://example.com/a",
+        "没打开 https://example.com/b",
+        "搜「天气」没成功",
+        "翻了以前的聊天记录「云朵 青柠」",
+        "用了 add_reminder（明天八点）",
+        "用了 add_reminder（昨天），没成功",
+    ]
+    # The provider does not say that its own try failed.
     assert "看了" not in note_text(["web_fetch https://example.com/b", found[1]])
+    assert note_text(found[4:5]) == "你当时真的做过：用了 add_reminder（明天八点）"
+
+
+def test_what_was_remembered_is_not_repeated_in_the_log():
+    calls = [
+        {"name": "remember", "args": {"fact": "怕黑"}, "result": "记住了。"},
+        {"name": "forget", "args": {"facts": ["怕黑"]}, "result": "没删。不是你说了算"},
+        {"name": "recall_message", "args": {"number": 5}, "result": "撤回了"},
+    ]
+    assert tool_notes(calls) == ["记下了一件事"]
+
+
+def test_only_what_claude_says_after_its_searches_is_the_answer():
+    def said(text):
+        return {"type": "text", "text": text}
+
+    search = {"type": "server_tool_use", "id": "s", "input": {"query": "天气"}}
+    result = {"type": "web_search_tool_result", "tool_use_id": "s", "content": []}
+    blocks = [said("我查查"), search, result, said("明天"), said("有雨")]
+    assert after_searching(blocks) == "明天有雨"
+    assert lookups({"content": blocks}) == ["搜了「天气」"]
+    # Without a word after the search, the last ones are all there is.
+    assert after_searching([said("我查查"), search, result]) == "我查查"
+    assert after_searching([said("在呢")]) is None
 
 
 def test_a_forward_is_kept_message_by_message():
@@ -309,6 +340,16 @@ def test_the_model_reads_a_forward_line_by_line():
     assert len(long) < 2600 and "（后面还有 " in long
     # In a quote it only says what it is.
     assert log.part(part, limit=40) == "[转发的聊天记录]"
+
+
+def test_reactions_stand_below_the_message():
+    said = message(WANG, "在吗", mid="a")
+    store = chat_with(said, message(LI, "在"), message(HUA, "在"))
+    for uid, code in ((LI, "76"), ("", "76"), (HUA, "128077"), ("999", "9728")):
+        store.react(CHAT, "a", uid, code)
+    log = make_view(store, CHAT, "云朵", store.window(CHAT, limit=9)).log
+    line = log.line(store.by_no(CHAT, said.no), None)
+    assert line.endswith("在吗\n    （星屿、你贴了 /赞；鹿鸣贴了 👍；有人贴了 ☀）")
 
 
 def test_pokes_say_who_is_meant():

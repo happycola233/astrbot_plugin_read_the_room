@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+from . import CHAT
 from .canvas import Canvas
 from .color import mix
 from .facts import Facts, comma, hour_words
@@ -138,7 +139,7 @@ class Poster(Canvas):
             story += [f"**{hint}**", "。" if i == len(self.facts.hints) - 1 else "，"]
         end = self.tell(story, y, 44, 66)
         y = end + 92
-        self.avatar("", 98, y - 12, 26)
+        self.avatar(CHAT, 98, y - 12, 26)
         self.text(142, y, self.facts.group, 32, MIDDLE, self.dim, limit=560)
         self.text(RIGHT, y, self.facts.dates, 32, MIDDLE, self.dim, "end")
         self.h = round(y + 62)

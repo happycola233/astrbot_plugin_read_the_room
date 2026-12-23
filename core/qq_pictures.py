@@ -27,6 +27,7 @@ class QQPictures:
         faces: Folder of the faces.
         avatars: Folder of the avatars.
         avatar_url: Address of an avatar with ``{uid}`` for the QQ number.
+        group_url: Address of a group's avatar with ``{group}`` for its number.
         on_error: Told about failures.
     """
 
@@ -35,16 +36,19 @@ class QQPictures:
         faces: Path,
         avatars: Path,
         avatar_url: str,
+        group_url: str,
         on_error: Callable[[str], None] = lambda text: None,
     ):
         self.face_folder = faces
         self.avatar_folder = avatars
+        self.group_folder = avatars / "groups"
         self.avatar_url = avatar_url
+        self.group_url = group_url
         self.on_error = on_error
         # Several pictures drawn at once want the same faces.
         self.fetching = asyncio.Lock()
         self.paused_until: dict[Path, float] = {}
-        for folder in (faces, avatars):
+        for folder in (faces, avatars, self.group_folder):
             folder.mkdir(parents=True, exist_ok=True)
         for old in faces.glob("*.webp"):
             if not old.stem.endswith(f"-{FACE_SIDE}"):
@@ -76,6 +80,16 @@ class QQPictures:
             lambda uid, data: data,
             AVATAR_SECONDS,
         )
+
+    async def group_avatar(self, group: str) -> Path | None:
+        """The file of a group's avatar by the number of the group, if there is one."""
+        address = self.group_url.format(group=group)
+        found = await self._get(
+            {group: (self.group_folder / group, address)},
+            lambda group, data: data,
+            AVATAR_SECONDS,
+        )
+        return found.get(group)
 
     async def _get(
         self,

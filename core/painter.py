@@ -14,6 +14,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
+from ..drawing import CHAT
 from .people import find_members
 from .pictures import PictureFiles
 from .qq_pictures import QQPictures
@@ -311,19 +312,26 @@ class Painter:
             *([person["uid"]] if person else []),
         }
         numbers = {uid: uid or self.store.get_meta(f"me:{chat}") for uid in shown}
+        _, kind, target = chat.split(":", 2)
+        if kind != "GroupMessage":
+            # A private chat has the face of whoever it is with.
+            numbers[CHAT] = target
         faces: Iterable[str] = (
             face["name"] for face in (*data["faces"], *person.get("faces", ()))
         )
         avatars, drawn = await asyncio.gather(
             self.web.avatars(set(numbers.values())), self.web.faces(set(faces))
         )
+        paths = {
+            uid: str(avatars[number])
+            for uid, number in numbers.items()
+            if number in avatars
+        }
+        if kind == "GroupMessage" and (own := await self.web.group_avatar(target)):
+            paths[CHAT] = str(own)
         stickers = [*data["stickers"], *person.get("liked", ())]
         return {
-            "avatars": {
-                uid: str(avatars[number])
-                for uid, number in numbers.items()
-                if number in avatars
-            },
+            "avatars": paths,
             "faces": {name: str(path) for name, path in drawn.items()},
             "stickers": {
                 one["key"]: str(self._sticker(one["key"])) for one in stickers

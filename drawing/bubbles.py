@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from . import CHAT
 from .canvas import Canvas
 from .color import lch, mix
 from .facts import Facts, comma, hour_words
@@ -32,7 +33,7 @@ class Pool(Canvas):
         for x, y, r in spots or ((985, 330, 150), (40, 760, 110), (1030, 1240, 96)):
             self.circle(x, y, r, PALE)
         self.circle(104, 100, 37, WHITE)
-        self.avatar("", 104, 100, 32)
+        self.avatar(CHAT, 104, 100, 32)
         self.text(158, 112, facts.group, 34, BOLD, SOFT, limit=520)
         self.text(RIGHT, 112, facts.dates, 34, NUMBER, SOFT, "end")
         if title:

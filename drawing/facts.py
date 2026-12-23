@@ -14,6 +14,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from . import CHAT
 from .color import lch, rgb, to_oklch
 from .text import FONTS, runs
 
@@ -162,7 +163,7 @@ class Facts:
     # ---- pictures ----
 
     def portrait(self, uid: str) -> Image.Image:
-        """Somebody's avatar, square; if there is none, their initial on a colour."""
+        """The avatar of somebody, or of the chat, square; without one, the initial on a colour."""
         key = ("portrait", uid)
         if key not in self._made:
             image = _open(self.files.get("avatars", {}).get(uid, ""))
@@ -175,11 +176,13 @@ class Facts:
         return self._made[key]
 
     def _initial(self, uid: str) -> Image.Image:
-        hue = HUES[zlib.crc32((uid or self.bot).encode()) % len(HUES)]
+        name = self.group if uid == CHAT else self.names.get(uid, "")
+        own = self.group if uid == CHAT else uid or self.bot
+        hue = HUES[zlib.crc32(own.encode()) % len(HUES)]
         image = Image.new("RGBA", (640, 640), (*rgb(lch(0.72, 0.13, hue)), 255))
         pen = ImageDraw.Draw(image)
         # The first letter one can read; a name of nothing but signs gets a figure.
-        letters = "".join(ch for ch in self.names.get(uid, "") if ch.isalnum())
+        letters = "".join(ch for ch in name if ch.isalnum())
         if found := runs(letters.upper(), "Sans700"):
             family, text = found[0]
             pen.text((320, 320), text[0], "white", ImageFont.truetype(str(FONTS / f"{family}.ttf"), 330), "mm")

@@ -1,7 +1,9 @@
 """Members ask in their own words; the right numbers of the right people must come out."""
 
+import asyncio
 import time
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 from astrbot_plugin_read_the_room.core.painter import Painter
@@ -15,6 +17,7 @@ from astrbot_plugin_read_the_room.core.report import (
     read_styles,
 )
 from astrbot_plugin_read_the_room.core.statistics import Statistics
+from astrbot_plugin_read_the_room.drawing import CHAT as THE_CHAT
 from astrbot_plugin_read_the_room.drawing import STYLES
 
 from .helpers import CHAT, HUA, LI, WANG, chat_with, message
@@ -208,6 +211,32 @@ def test_the_menu_does_not_give_the_answers_away():
     names = [row["ask"] for row in asked if row["kind"] == "pair"]
     assert "鹿鸣" not in "".join(names)
     assert not any(name in row["tease"] for row in asked for name in ("青柠", "星屿"))
+
+
+class Web:
+    """QQ's servers, which have a picture of everybody and of every group."""
+
+    async def avatars(self, uids):
+        return {uid: Path(f"person {uid}") for uid in uids}
+
+    async def group_avatar(self, group):
+        return Path(f"group {group}")
+
+    async def faces(self, names):
+        return {}
+
+
+@pytest.mark.parametrize(
+    ("chat", "face"),
+    [(CHAT, "group 1"), (f"qq:FriendMessage:{HUA}", f"person {HUA}")],
+)
+def test_next_to_the_name_of_a_chat_stands_its_own_picture(chat, face):
+    """It was the bot's, which looked as if that were the group's."""
+    asked = painter(*talk(), me="10000")
+    asked.web = Web()
+    (one,) = ask(asked)
+    avatars = asyncio.run(asked._files(chat, one.data))["avatars"]
+    assert (avatars[THE_CHAT], avatars[LI]) == (face, f"person {LI}")
 
 
 @pytest.mark.parametrize("style", STYLES)

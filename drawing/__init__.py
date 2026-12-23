@@ -13,3 +13,5 @@ STYLES = {
     "漫画": "manga",
     "格子": "tiles",
 }
+# Stands for the chat itself among the people with an avatar; the bot is "".
+CHAT = "chat"

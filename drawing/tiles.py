@@ -6,6 +6,7 @@ import math
 from collections.abc import Sequence
 from typing import Any, NamedTuple
 
+from . import CHAT
 from .canvas import Canvas
 from .color import lch, mix
 from .facts import Facts, comma, hour_words
@@ -52,7 +53,7 @@ class Board(Canvas):
 
     def __init__(self, facts: Facts, title: str):
         super().__init__(facts, bg=BG)
-        self.avatar("", 82, 100, 44)
+        self.avatar(CHAT, 82, 100, 44)
         right = max(width(facts.dates, 34, B), 120)
         room = 1042 - right - 30 - 146
         self.text(146, 92, title, shrink(title, 48, H, room), H, INK, limit=room)

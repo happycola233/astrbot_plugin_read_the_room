@@ -164,6 +164,7 @@ AVATAR_TOOLS = ("qq_avatar",)
 LOOK_TOOL = "look_at_picture"
 REPORT_TOOL = "draw_report"
 AVATAR_URL = "https://q1.qlogo.cn/g?b=qq&nk={uid}&s=640"
+GROUP_AVATAR_URL = "https://p.qlogo.cn/gh/{group}/{group}/640/"
 # AstrBot's own ways to answer in groups: a bare "@bot", and joining in by chance.
 BUILTIN_STAR = "builtin_stars.astrbot.main"
 BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
@@ -173,7 +174,7 @@ BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
     PLUGIN_NAME,
     "happycola233",
     "让机器人像群友一样聊天：看懂上下文和图片，自己判断什么时候开口，记得自己说过什么",
-    "1.7.0",
+    "1.7.1",
 )
 class ReadTheRoom(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -190,6 +191,7 @@ class ReadTheRoom(Star):
             self.captioner.files.faces,
             data / "avatars",
             AVATAR_URL,
+            GROUP_AVATAR_URL,
             on_error=logger.warning,
         )
         self.painter = Painter(

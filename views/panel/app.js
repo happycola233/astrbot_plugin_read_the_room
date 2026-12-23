@@ -68,6 +68,7 @@ const OUTCOMES = {
   quiet: ["没开口", "calm"],
   skip: ["没问", "calm"],
   poked: ["戳了他一下", "calm"],
+  reacted: ["只贴了个表情", "calm"],
   silent: ["写之前想了想，没说", "calm"],
   redo: ["对方又补充了，这版没发", "calm"],
   recalled: ["对方撤回了，没发", "calm"],
@@ -650,7 +651,8 @@ function decisionRow(item) {
       <span class="why">${source}${item.source === "called" ? "" : `：${esc(item.reason)}`}</span>`;
   } else {
     const reason = item.reason && item.source !== "called" ? `：${esc(item.reason)}` : "";
-    said = `<span class="outcome ${tone}">${tone === "bad" ? icon("alert") : ""}${outcome}${reason}</span>`;
+    const what = item.state === "reacted" ? messageHtml(item.output.replace(/^（|）$/g, "")) : outcome;
+    said = `<span class="outcome ${tone}">${tone === "bad" ? icon("alert") : ""}<span>${what}${reason}</span></span>`;
   }
   const wait = item.stats.wait ? `<span class="wait" title="从看到消息到发出">${Math.round(item.stats.wait)} 秒</span>` : "";
   return `<button type="button" class="decision ${item.reply ? "spoke" : "kept"}" data-do="decision" data-id="${item.id}">
@@ -735,7 +737,7 @@ const stepHtml = (name, title, meta, body, tone = "") =>
   `<li class="${tone}"><span class="step-icon">${icon(name)}</span><div><h3>${title}${meta ? `<small>${meta}</small>` : ""}</h3>${body}</div></li>`;
 
 function renderDrawer(detail) {
-  const { gate, reply, raw, thinking, error, lookups, calls, fixed } = detail.detail;
+  const { gate, reply, raw, remark, thinking, error, lookups, calls, fixed } = detail.detail;
   const stats = detail.stats;
   const called = detail.source === "called";
   $("drawer-title").textContent = called ? (stats.named ? "有人提到它" : "有人叫它") : detail.state === "skip" ? "没去问模型" : detail.reply ? "自己插话" : "没开口";
@@ -772,6 +774,9 @@ function renderDrawer(detail) {
     const tools = reply?.tools?.length ? `<p class="faint">能用的工具：${reply.tools.map(esc).join("、")}</p>` : "";
     const redo = stats.redo ? "<p>写到一半对方又补充了，所以重写了一次。</p>" : "";
     steps.push(stepHtml("edit", "写回复", tokensText(stats, "reply"), redo + requests.join("") + tools + fold("它当时的思考", thinking) + fold("模型原话", raw)));
+    if (remark) {
+      steps.push(stepHtml("chat", "查之前先说了一句", `从看到消息算起 ${seconds(stats.remark)}`, `<div class="bubble">${messageHtml(remark)}</div>`));
+    }
     if (calls?.length) {
       steps.push(stepHtml("zap", "用了工具", `${calls.length} 次`, calls.map(callHtml).join("")));
     }
@@ -945,12 +950,19 @@ function chatRow(item, previous) {
   if (item.poke) {
     return `${head}<p class="poke${marked ? " marked" : ""}" data-no="${item.no}" title="#${item.no}，${clock(item.ts)}">${pokeHtml(item.poke, name)}</p>`;
   }
+  const reactions = item.reactions
+    .map(({ label, names, mine }) => {
+      const some = names.length > 3 ? `${names.slice(0, 2).join("、")} 等 ${names.length} 人` : names.join("、");
+      return `<span class="${mine ? "mine" : ""}" title="${esc(names.join("、"))}"><i>${withFaces(label, esc)}</i>${esc(some)}</span>`;
+    })
+    .join("");
   const drawn = item.forwards?.length || item.images.some((image) => image.size);
   const bare = !item.quote && drawn && !item.text.replace(PICTURE, "").trim();
   return `${head}<div class="line ${item.self ? "self" : ""} ${follows && !marked ? "follows" : ""} ${item.recalled ? "recalled" : ""} ${marked ? "marked" : ""}" data-no="${item.no}">
     ${avatar(name, item.self ? currentChat()?.bot : item.uid)}
     <div class="said-by"><b title="${esc(who)}">${esc(name)}</b><em>#${item.no}</em></div>
     <div class="bubble${bare ? " bare" : ""}" title="#${item.no}，${clock(item.ts)}">${quoteHtml(item.quote, day)}${item.text ? messageHtml(item.text, item.images, state.filter.q) : ""}${(item.forwards || []).map((forward) => forwardCard(forward, item.no, state.filter.q)).join("")}</div>${why}
+    ${reactions ? `<p class="reactions">${reactions}</p>` : ""}
     ${notes.map(([name, text]) => `<p class="note">${icon(name)}<span>${esc(text)}</span></p>`).join("")}
   </div>`;
 }

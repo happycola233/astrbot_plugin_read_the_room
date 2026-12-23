@@ -68,8 +68,8 @@ class ClaudeSearches:
         self.wrapped.append((owner, name, wrapper))
 
     def _catching(self, original: Any) -> Any:
-        async def create(messages: Any, *args: Any, **kwargs: Any) -> Any:
-            answer = await original(messages, *args, **kwargs)
+        async def create(api: Any, /, *args: Any, **kwargs: Any) -> Any:
+            answer = await original(api, *args, **kwargs)
             if (answers := _answers.get()) is not None:
                 answers.append(answer)
             return answer
@@ -77,7 +77,7 @@ class ClaudeSearches:
         return create
 
     def _reading(self, original: Any) -> Any:
-        async def text_chat(provider: Any, *args: Any, **kwargs: Any) -> Any:
+        async def text_chat(provider: Any, /, *args: Any, **kwargs: Any) -> Any:
             # Only AstrBot's tool loop passes an abort signal.
             if "abort_signal" not in kwargs or not self.wanted():
                 return await original(provider, *args, **kwargs)

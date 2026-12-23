@@ -69,7 +69,8 @@ def lookups(raw: Any, text: str = "") -> list[str]:
     notes: list[str] = []
     match = RECORD_PATTERN.search(text or "")
     if match:
-        notes += [line.strip() for line in match.group(1).splitlines() if line.strip()]
+        lines = map(str.strip, match.group(1).splitlines())
+        notes += [_from_record(line) for line in lines if line]
     # OpenAI Responses: output items.
     for item in [] if match else _list(_get(raw, "output")):
         if _get(item, "type") != "web_search_call":
@@ -186,11 +187,15 @@ def tool_notes(calls: list[dict[str, Any]]) -> list[str]:
     return list(dict.fromkeys(notes))
 
 
-def _without_results(note: str) -> str:
-    """One lookup without the titles it found."""
-    call = CALL_PATTERN.fullmatch(note)
+def _from_record(line: str) -> str:
+    """One line of a ``<工具记录>`` block, without the titles that were found.
+
+    They are a fraction of what the model read. Asked later, it misses its own
+    facts in them and takes back what was right.
+    """
+    call = CALL_PATTERN.fullmatch(line)
     if call is None:
-        return note
+        return line
     tool, target, outcome = call.groups()
     failed = (outcome or "").startswith(("失败", "没有"))
     if tool == "web_search":
@@ -201,9 +206,6 @@ def _without_results(note: str) -> str:
 def note_text(notes: list[str]) -> str:
     """The notes as one line for the chat log.
 
-    Titles stay out: they are a fraction of what the model read. Asked later,
-    it misses its own facts in them and takes back what was right.
-
     Args:
         notes: What :func:`lookups` and :func:`tool_notes` found.
 
@@ -212,10 +214,9 @@ def note_text(notes: list[str]) -> str:
     """
     if not notes:
         return ""
-    calls = list(dict.fromkeys(map(_without_results, notes)))
     # A provider does not tell when its own try at a page failed.
-    failed = {call.removeprefix("没打开 ") for call in calls if "没打开 " in call}
-    calls = [call for call in calls if call.removeprefix("看了 ") not in failed]
+    failed = {note.removeprefix("没打开 ") for note in notes if "没打开 " in note}
+    calls = [note for note in notes if note.removeprefix("看了 ") not in failed]
     text = "；".join(calls)
     if len(text) > MAX_CHARS:
         text = text[:MAX_CHARS] + "…"

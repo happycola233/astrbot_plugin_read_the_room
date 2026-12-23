@@ -199,13 +199,13 @@ def test_the_note_says_what_was_looked_up_but_not_the_titles():
         '<工具记录 说明="…">\nweb_search「云朵 1.2」→ 共 9 条：云朵 1.1 发布｜云朵\n'
         "web_fetch https://example.com/a →「云朵 - 首页」\n</工具记录>\n是 1.2",
     )
-    assert "云朵 1.1 发布" in found[0]
     assert note_text(found).endswith("：搜了「云朵 1.2」；看了 https://example.com/a")
     # A failed lookup must not count as proof.
-    failed = [
-        "web_search「天气」→ 失败：unavailable",
-        "web_fetch https://a.b → 没有拿到结果",
-    ]
+    failed = lookups(
+        None,
+        "<工具记录>web_search「天气」→ 失败：unavailable\n"
+        "web_fetch https://a.b → 没有拿到结果</工具记录>",
+    )
     assert note_text(failed) == "你当时查过：搜「天气」没成功；没打开 https://a.b"
     assert note_text([]) == ""
 
@@ -258,7 +258,7 @@ def test_every_tool_leaves_a_note_whoever_made_it():
         "用了 add_reminder（昨天），没成功",
     ]
     # The provider does not say that its own try failed.
-    assert "看了" not in note_text(["web_fetch https://example.com/b", found[1]])
+    assert "看了" not in note_text(["看了 https://example.com/b", found[1]])
     assert note_text(found[4:5]) == "你当时真的做过：用了 add_reminder（明天八点）"
 
 

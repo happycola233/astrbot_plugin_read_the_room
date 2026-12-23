@@ -20,6 +20,7 @@ from astrbot.api.web import error_response, json_response, request, stream_respo
 
 from .core import memory, prompts
 from .core.context import View, diary_text, gate_prompt, make_view, reply_prompt
+from .core.faces import reaction_label
 from .core.models import Decision, Message
 from .core.people import (
     ALIAS_LENGTH,
@@ -616,6 +617,17 @@ class Panel:
                 "decision": links.get(message.no, 0),
                 "quote": quote(message),
                 "images": pictures(message),
+                "reactions": [
+                    {
+                        "label": reaction_label(one["code"]),
+                        "mine": "" in one["uids"],
+                        "names": [
+                            view.log.labels.get(uid, uid) if uid else view.log.bot_name
+                            for uid in one["uids"]
+                        ],
+                    }
+                    for one in message.reactions
+                ],
             }
             for message in view.messages
         ]

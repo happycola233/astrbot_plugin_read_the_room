@@ -100,6 +100,7 @@ from .core.statistics import Statistics
 from .core.store import BY_BOT, BY_USER, Store
 from .core.vision import Captioner, can_see, clean_caption, vision_prompt
 from .drawing import STYLES
+from .painting import Paintings
 from .panel import Panel
 
 PLUGIN_NAME = "astrbot_plugin_read_the_room"
@@ -219,7 +220,7 @@ BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
     PLUGIN_NAME,
     "happycola233",
     "让机器人像群友一样聊天：看懂上下文和图片，自己判断什么时候开口，记得自己说过什么",
-    "1.8.1",
+    "1.10.0",
 )
 class ReadTheRoom(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -252,6 +253,7 @@ class ReadTheRoom(Star):
         self.preparing: asyncio.Task | None = None
         self.unprepared = ""
         self.recorder = qq.SendRecorder(self._record_sent)
+        self.paintings = Paintings(self, CURRENT_RUN)
         self.sender = qq.SessionSender(self._unasked)
         self.claude = ClaudeSearches(
             wanted=lambda: CURRENT_RUN.get() is not None,
@@ -1337,6 +1339,11 @@ class ReadTheRoom(Star):
             called=run.called,
             limit=settings.photos if self._can_see(run.chat) else 0,
         )
+        try:
+            attached = self.paintings.prepare(run, attached)
+        except Exception as exc:
+            run.data["painting_candidates"] = []
+            logger.warning(f"[读空气] 本轮不提供绘图工具 {type(exc).__name__}")
         built = reply_prompt(
             view,
             run.decision,
@@ -2077,7 +2084,12 @@ class ReadTheRoom(Star):
             picture.drawing.cancel()
         sent: list[Message] = run.data.get("sent", [])
         reply: ParsedReply | None = run.data.get("reply")
-        if sent:
+        painting = run.data.get("painting")
+        if painting:
+            # The job may finish before or after this pipeline's last hook.
+            # Its receipt and outcome are maintained by Paintings.progress.
+            state = None
+        elif sent:
             state = "sent"
         elif run.data.get("poked"):
             state = "poked"
@@ -2124,7 +2136,7 @@ class ReadTheRoom(Star):
             self.store.update_decision(
                 run.decision.log,
                 state=state,
-                output=output,
+                output=None if painting else output,
                 stats=stats,
                 detail={
                     "raw": run.data.get("raw", ""),
@@ -2186,7 +2198,9 @@ class ReadTheRoom(Star):
         for part in message.images():
             data = qq.image_bytes(part)
             caption = meaning
-            if data and self.drawn:
+            if data and run and run.data.get("painting_captions"):
+                caption = run.data["painting_captions"].get(image_key(data), meaning)
+            elif data and self.drawn:
                 caption = self.drawn.get(image_key(data), meaning)
             part.pop("url", None)
             part.pop("file", None)

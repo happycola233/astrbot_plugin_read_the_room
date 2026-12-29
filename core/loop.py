@@ -178,6 +178,7 @@ class ChatLoop:
         if (
             run is not None
             and not run.sending
+            and not run.data.get("painting")
             and not run.cancelled
             and run.redo < self.timing().max_redo
             and self._adds_to(held, run)

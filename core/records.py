@@ -19,7 +19,7 @@ WEB_TOOL_PATTERN = re.compile(r"web|page|fetch|browse|url", re.I)
 FAILED_PATTERN = re.compile(r"\s*(?:没打开|没搜到|error\b)", re.I)
 # What the log shows without a note: a message taken back, the picture drawn,
 # or the text that was sent.
-SHOWN = frozenset(("recall_message", "draw_report", "send_message_to_user"))
+SHOWN = frozenset(("recall_message", "draw_report", "paint_image", "send_message_to_user"))
 LOOKED = ("搜了", "看了", "翻了")
 MISSED = ("搜「", "没打开 ")
 MAX_ASKED = 60

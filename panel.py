@@ -78,6 +78,7 @@ FORWARD_TEXT = 3000
 # and leads to the whole one.
 QUOTE_TEXT = 300
 COMPANIONS = (
+    ("astrbot_plugin_chat_painter", "聊天生图", "根据聊天要求画图、看成图和接着改图"),
     ("astrbot_plugin_gpt_web", "GPT 联网", "让 GPT 能上网，又不丢别的工具"),
     ("astrbot_plugin_stealer", "表情包小偷", "攒表情包"),
     ("astrbot_plugin_expression_learner", "表达学习", "学群友怎么说话"),

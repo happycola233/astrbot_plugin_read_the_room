@@ -19,13 +19,13 @@
 </p>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/happycola233/astrbot_plugin_read_the_room/main/docs/screenshots/overview-dark.png">
   <img src="docs/screenshots/overview.png" alt="读空气总览，查看近七天的消息走势、发言排行和机器人参与情况" width="100%">
 </picture>
 
 <p align="center">
   管理页内嵌在 <a href="https://github.com/AstrBotDevs/AstrBot">AstrBot</a> WebUI，跟随明暗主题。<br>
-  <sub>所有截图均使用虚构的群聊、成员、头像和统计数据。</sub>
+  <sub>所有截图均使用虚构的群聊、成员、头像和统计数据 · <a href="docs/screenshots/overview.png">浅色原图</a> · <a href="docs/screenshots/overview-dark.png">深色原图</a></sub>
 </p>
 
 ## 它为什么接了这句话
@@ -53,12 +53,22 @@
 | 已经有对话模型，想让机器人学群友的口吻 | [表达学习](https://github.com/happycola233/astrbot_plugin_expression_learner) · 从指定的 QQ 群学说话方式，回复时挑几条作参考。嵌入模型可选 |
 | 用 OpenAI Responses 接入 GPT，想联网搜索又保留插件工具 | [GPT 联网](https://github.com/happycola233/astrbot_plugin_gpt_web) · 让两类工具一起用。其他支持工具调用的模型也能读网页 |
 | QQ 用 aiocqhttp，想把 B 站分享变成能直接播放的视频 | [B 站视频发送](https://github.com/happycola233/astrbot_plugin_bilibili_video_sender) · 处理链接和小程序卡片。需要 ffmpeg，无需对话模型 |
+| 在 QQ 里画几版插画，或发照片让机器人改图 | [聊天生图](https://github.com/happycola233/astrbot_plugin_chat_painter) · 按编号继续改图。需要 AstrBot 4.30.5+、SnowLuma 和图片服务。[搭配说明](#在-qq-里画图和改图) |
 
 **先把群聊跑起来**，只装读空气，填好「接管的群」。想让它说话更像这个群，再加 [表达学习](https://github.com/happycola233/astrbot_plugin_expression_learner)，把同一个群填进「学习的群」。两边的群名单各自设置。
 
 **需要查资料时**，先看[回复模型怎么联网](#模型怎么联网)。用 GPT 搜索时，[GPT 联网](https://github.com/happycola233/astrbot_plugin_gpt_web) 会把搜索记录交给读空气，下一轮还能知道上一次查了什么。
 
 **群里经常分享视频**，再加 [B 站视频发送](https://github.com/happycola233/astrbot_plugin_bilibili_video_sender)。默认由它处理视频，读空气在接管的聊天里记下这条分享已被处理，不会再对着链接回一句。
+
+### 在 QQ 里画图和改图
+
+群里有人说「画一下这周的发言排行」，读空气自带的群报就能做。想画插画、改照片，再装 **[聊天生图](https://github.com/happycola233/astrbot_plugin_chat_painter)**。从读空气 **v1.9.1** 起，两个插件可以配合使用。请在两边都允许这个群，给聊天生图配好图片接口。
+
+- **发照片改图**　在**同一条 QQ 消息**里 @ 机器人，附上猫的照片，写「把背景换成海边，猫保持原样」。也可以引用自己之前发的照片，前提是原图仍可用。合并转发里的图片可以看，想改时要取出来重发。
+- **选择原图**　用 Images 改图时，打开「支持改图和参考图」，上游需支持 `/images/edits`。读空气只把本轮模型能看到、由请求人自己发的普通照片列为候选。聊天生图按模型选的编号提交原图。
+- **画群友合照**　读空气 **v1.10.0+** 配合 **聊天生图 v0.4.0+**，选 Images 并开启「允许使用 QQ 头像作为参考图」。直接说「画我和 @小雨 的海边合照」，小雨用 QQ 的 @ 选中即可。两人的头像原图会发给图片上游，读空气的「决策」会列出用了谁的头像。仅想让机器人看头像，不需要开启这个选项。
+- **收到成图**　模型看到结果后，读空气把文字和图片合在一条消息里，群里引用你的请求，私聊直接发。在读空气的「决策」查选中了哪条消息，在聊天生图的「任务」查绘图进度。
 
 ## 安装
 
@@ -373,6 +383,7 @@ GPT 写 `{"reasoning": {"effort": "high", "summary": "concise"}}`。
 | `search_chat` | 翻以前的聊天记录、日记和记得的事：按关键词、人、日期，或者看某条消息的前后文 |
 | `look_at_picture` | 按编号看某条消息里的原图：长图一段一段看，大图能放大一角；也能看群友的头像 |
 | `draw_report` | 把这个聊天的统计画成图：哪种图、哪段时间、谁的、什么画风，都按群友的原话填 |
+| `paint_image` | 选装[聊天生图](#在-qq-里画图和改图)并使用 Images 时可用。按要求画新图、改照片，或选择本轮点名的群友头像画合照 |
 | `remember` | 有人明确要它记住某件事时用，记下的会固定，不会被整理掉；记错了的直接换成对的 |
 | `forget` | 有人让它忘掉某件事时用，马上删掉，以后也不再记 |
 | `recall_message` | 撤回自己发过的一条消息 |

@@ -46,6 +46,7 @@ const LOOP_STATES = {
   replying: "正在写回复",
 };
 const TOOLS = {
+  paint_image: "画图或改图",
   read_web_page: "读网页",
   look_at_web_page: "看网页的样子",
   search_chat: "翻聊天记录",
@@ -64,6 +65,10 @@ const TOOLS = {
 };
 // What became of a decision: text and tone.
 const OUTCOMES = {
+  painting: ["正在处理图片", "busy"],
+  review_failed: ["成图待补看", "bad"],
+  uncertain: ["需要核对上游或 QQ 回执", "bad"],
+  undelivered: ["作品未交付", "bad"],
   writing: ["正在写", "busy"],
   quiet: ["没开口", "calm"],
   skip: ["没问", "calm"],
@@ -780,6 +785,16 @@ function renderDrawer(detail) {
     }
     if (calls?.length) {
       steps.push(stepHtml("zap", "用了工具", `${calls.length} 次`, calls.map(callHtml).join("")));
+    }
+    const art = detail.detail.painting;
+    if (art) {
+      const via = art.mode === "images" ? "Images" : "Responses";
+      const seen = art.seen === "native" ? "同一轮生成后作答" : art.seen === "vision" ? "主模型已收到整批成图并作答" : "尚未确认看图";
+      const refs = art.parents.length ? " · 参考图 " + art.parents.map(p => typeof p === "number" ? "图 " + p : p).join("、") : "";
+      const order = art.order.length ? " · 发送顺序 " + art.order.join(" → ") : "";
+      steps.push(stepHtml("image", "画图 · " + esc(art.state), via,
+        `<p>回复 #${Number(art.number)}${esc(refs)} · 收到 ${Number(art.count)} 张 · ${seen}${esc(order)}</p>` +
+        fold("看图后的回复", art.text) + (art.error ? `<p class="error">${esc(art.error)}</p>` : "")));
     }
     if (lookups?.length) {
       steps.push(stepHtml("search", "查了什么", "", `<ul>${lookups.map((text) => `<li>${esc(text)}</li>`).join("")}</ul>`));

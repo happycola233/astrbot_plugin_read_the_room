@@ -69,6 +69,24 @@ class QQPictures:
             lambda name, data: unpack_face(archives[name], data),
         )
 
+    async def portrait(self, uid: str) -> bytes:
+        """A current avatar for one edit. Don't overwrite the group report cache."""
+        if not uid.isdecimal():
+            raise ValueError("无效的头像来源。")
+        limit = 6 * 1024 * 1024
+        timeout = aiohttp.ClientTimeout(total=TIMEOUT)
+        async with (
+            aiohttp.ClientSession(timeout=timeout, trust_env=True) as web,
+            web.get(self.avatar_url.format(uid=uid)) as resp,
+        ):
+            resp.raise_for_status()
+            data = bytearray()
+            async for chunk in resp.content.iter_chunked(65536):
+                if len(data) + len(chunk) > limit:
+                    raise ValueError("头像文件过大。")
+                data.extend(chunk)
+            return bytes(data)
+
     async def avatars(self, uids: Iterable[str]) -> dict[str, Path]:
         """The files of some people's avatars by QQ number, as far as there are any."""
         return await self._get(

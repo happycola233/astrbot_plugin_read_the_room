@@ -3,7 +3,24 @@
 import asyncio
 
 import pytest
-from astrbot_plugin_read_the_room.qq import SendRecorder, sent_parts
+from astrbot.api.message_components import Face, Image
+from astrbot_plugin_read_the_room.qq import SendRecorder, inline_faces, sent_parts
+
+
+def test_snowluma_faces_with_pictures_keep_the_image_order():
+    face = Face(id=319)
+    first, second = Image(file="first.png"), Image(file="second.png")
+    text = object()
+    mixed = inline_faces([text, face, first, Face(id=324), second])
+    assert mixed[0] is text and mixed[2] is first and mixed[4] is second
+    assert [(part.id, part.large) for part in mixed[1::2]] == [
+        (319, False),
+        (324, False),
+    ]
+    # A separate bubble still uses SnowLuma's default, even with the same face.
+    assert inline_faces([face])[0] is face
+    assert inline_faces([text, face])[1] is face
+    assert getattr(face, "large", None) is None
 
 
 class Bot:

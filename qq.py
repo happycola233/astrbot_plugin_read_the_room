@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from astrbot.api import logger
+from astrbot.api.message_components import Face, Image
 
 from .core.models import Part
 from .core.segments import forward_items, parse_segments
@@ -24,6 +25,24 @@ SEND_ACTIONS = {
     "send_group_forward_msg",
     "send_private_forward_msg",
 }
+
+
+class _SmallFace(Face):
+    # AstrBot's Face ignores undeclared constructor arguments. Declare the
+    # field here so its OneBot serializer actually includes large=false.
+    large: bool = False
+
+
+def inline_faces(parts: list[Any]) -> list[Any]:
+    """Use small QQ faces in a single message that also contains pictures."""
+    # Work around a SnowLuma 2.4.2 compatibility issue. It sends supported
+    # faces such as /比心 as animated (service 37) even in mixed messages.
+    # QQ can then hide the following image despite a successful upload.
+    # With large=false the same face uses service 33 and the image appears.
+    if not any(isinstance(part, Image) for part in parts):
+        return parts
+    # Leave custom components with their own serialization alone.
+    return [_SmallFace(id=part.id) if type(part) is Face else part for part in parts]
 
 
 def group_chat(platform_id: str, group_id: Any) -> str:

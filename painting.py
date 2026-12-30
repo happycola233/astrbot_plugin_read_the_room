@@ -16,6 +16,7 @@ from .core.models import Attached, Seen
 from .core.people import clean_name
 from .core.pictures import image_key
 from .core.reply import QUOTE_PATTERN, SPLIT, take_apart, with_pictures
+from .qq import inline_faces
 
 PLUGIN = "astrbot_plugin_chat_painter"
 
@@ -346,7 +347,9 @@ class Paintings:
                 parts.append(Plain(value))
         if len(order) != len(images):
             raise ValueError("Missing image in reply")
-        payload = await AiocqhttpMessageEvent._parse_onebot_json(MessageChain(parts))
+        payload = await AiocqhttpMessageEvent._parse_onebot_json(
+            MessageChain(inline_faces(parts))
+        )
         if not self.valid(job) or not allowed():
             return None
         run.data["painting_captions"] = captions

@@ -5,43 +5,86 @@
 
 <p align="center">
   <strong>让 QQ 机器人懂得接话，也懂得安静。</strong><br>
-  看得懂上下文和图片，记得群友。每次为什么回、为什么没回，在 AstrBot 里点开就能看。
+  几个人同时聊，分得清谁在回谁。能翻旧消息、看图、记住群友，也能自己 @ 人。<br>
+  在 AstrBot 原生风格的管理页里，点开一条消息就能回看它为什么接话。
 </p>
 
 <p align="center">
   <a href="#安装">安装</a> ·
   <a href="#要装哪些插件">搭配</a> ·
   <a href="#它为什么接了这句话">决策回放</a> ·
+  <a href="#到底是谁在喵">群聊实录</a> ·
+  <a href="#泡泡去要歌单">工具调用</a> ·
   <a href="#称呼和记忆">记忆</a> ·
   <a href="#群报问一句画一张图">群报</a> ·
   <a href="#管理页面">管理</a> ·
   <a href="#配置">配置</a>
 </p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/happycola233/astrbot_plugin_read_the_room/main/docs/screenshots/overview-dark.png">
-  <img src="docs/screenshots/overview.png" alt="读空气总览，查看近七天的消息走势、发言排行和机器人参与情况" width="100%">
-</picture>
-
-<p align="center">
-  管理页内嵌在 <a href="https://github.com/AstrBotDevs/AstrBot">AstrBot</a> WebUI，跟随明暗主题。<br>
-  <sub>所有截图均使用虚构的群聊、成员、头像和统计数据 · <a href="docs/screenshots/overview.png">浅色原图</a> · <a href="docs/screenshots/overview-dark.png">深色原图</a></sub>
-</p>
+在 **AstrBot 4.30+** 里用 **aiocqhttp** 接好 **SnowLuma**，从[仓库](https://github.com/happycola233/astrbot_plugin_read_the_room)安装读空气，在「设置」填上「接管的群」就能开始。群号留空时只在被叫到时回。[完整安装步骤](#安装)
 
 ## 它为什么接了这句话
 
-群里在约周六骑车。星屿带打气筒，阿柠带补胎片，群里的机器人「云朵」一直没插话。上次睡过头的「早睡」一开口，它倒是接上了。
+12 月 29 日，群里有人算了一下今年还剩几天。
 
-> **早睡**　我定了七个闹钟，这次肯定起得来<br>
-> **云朵**　第八个闹钟是阿柠在楼下按车铃
+> **甲**　今年只能活2天多了<br>
+> **甲**　[流泪]<br>
+> **泡泡**　别慌，元旦自动续费365天 [汪汪]<br>
+> **乙**　泡泡给我多充 365 天<br>
+> **泡泡**　给你充了，2028年到账，还多送你一天
 
-在手机上打开 **决策**，就能看到它接了谁的话，哪几次又决定不开口。点进其中一条，可以对照当时的聊天、判断理由、用过的工具和最后发出去的消息。
+第一句没人叫泡泡。它把那句话和流泪表情一起看了，选中第一条，理由是「跨年双关可接梗」。至于「自动续费」，是写回复的模型自己想到的。下一句乙喊了泡泡的名字，于是跳过判断，直接写回复。
 
 <p align="center">
-  <a href="docs/screenshots/messages-mobile.png"><img src="docs/screenshots/messages-mobile.png" width="32%" alt="手机上的消息页，云朵引用了早睡的七个闹钟"></a>
-  <a href="docs/screenshots/decisions-mobile.png"><img src="docs/screenshots/decisions-mobile.png" width="32%" alt="决策列表里能看到自己插话、被叫到和没开口的记录"></a>
-  <a href="docs/screenshots/decision-detail-mobile.png"><img src="docs/screenshots/decision-detail-mobile.png" width="32%" alt="展开一条决策，查看回复目标、判断理由、模型原话和发送结果"></a>
+  <a href="docs/screenshots/messages-mobile.png"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/happycola233/astrbot_plugin_read_the_room/main/docs/screenshots/messages-mobile-dark.png"><img src="docs/screenshots/messages-mobile.png" width="276" alt="消息页，从元旦续费一直聊到馄饨和彩礼"></picture></a>
+  <a href="docs/screenshots/decisions-mobile.png"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/happycola233/astrbot_plugin_read_the_room/main/docs/screenshots/decisions-mobile-dark.png"><img src="docs/screenshots/decisions-mobile.png" width="276" alt="决策页，自己插话、被叫到和没开口的记录排在一起"></picture></a>
+  <a href="docs/screenshots/decision-detail-mobile.png"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/happycola233/astrbot_plugin_read_the_room/main/docs/screenshots/decision-detail-mobile-dark.png"><img src="docs/screenshots/decision-detail-mobile.png" width="276" alt="打开自己插话的那次，看到选中的消息、跨年双关的判断和实际发出去的话"></picture></a>
 </p>
+
+<p align="center"><sub>依次是「消息」「决策」和点开一条决策后的详情，点图可放大。</sub></p>
+
+<sub>聊天节选自真实 QQ 群聊。机器人叫泡泡，群友用甲、乙、水水等代称，引用和 @ 也同步替换。长图按原顺序排版，动图取一帧，歌单卡片只留标题。管理页中的群资料、头像、编号、时间、耗时和统计均为演示数据。</sub>
+
+## 到底是谁在喵
+
+群友提议，平时都是水水拿泡泡当 AI 聊，今天能不能倒过来？
+
+<p align="center">
+  <a href="docs/screenshots/meow.png">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/happycola233/astrbot_plugin_read_the_room/main/docs/screenshots/meow-strip-dark.png">
+      <img src="docs/screenshots/meow-strip.png" width="780" alt="从「算了抑制一下」到泡泡让水水每句话带个喵。水水照做了，另一个群友也跟着喵，最后泡泡吐槽人脑大模型串了上下文。">
+    </picture>
+  </a><br>
+  <sub><a href="docs/screenshots/meow.png">竖版长图</a> · <a href="docs/screenshots/meow-dark.png">深色长图</a></sub>
+</p>
+
+泡泡只让水水说「喵」。后来乙在一句话末尾也带了个「喵」，泡泡当场回了句「你自己都喵上了，自己暖去」。隔了几条，甲说起大模型，它又把两个人都捎上了。
+
+这次还能在「决策」里看到一个细节。写最后一句时，[表达学习](https://github.com/happycola233/astrbot_plugin_expression_learner) 给的参考里恰好有「人脑大模型」。至于谁让谁喵、谁又跟着喵了，要看前面的聊天才知道。
+
+## 泡泡去要歌单
+
+有人让泡泡锐评一下水水的歌单。它说「我翻翻水水以前晒过歌单没」，翻完就直接去找本人了。
+
+<p align="center">
+  <a href="docs/screenshots/playlist.png">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/happycola233/astrbot_plugin_read_the_room/main/docs/screenshots/playlist-strip-dark.png">
+      <img src="docs/screenshots/playlist-strip.png" width="540" alt="泡泡翻过聊天记录，主动 @ 水水要歌单。群友说「靠居然还主动@人」，水水随后分享了歌单，泡泡引用那张卡片接着聊。">
+    </picture>
+  </a><br>
+  <sub><a href="docs/screenshots/playlist.png">竖版长图</a> · <a href="docs/screenshots/playlist-dark.png">深色长图</a></sub>
+</p>
+
+这次只查了一遍。打开「决策」可以看到，泡泡用 `search_chat` 同时限定了**发言人「水水」**和**关键词「歌单」**。没找到想要的歌单，它就 @ 了水水。等水水把歌单发来，它又引用了那张卡片。
+
+读空气给 AstrBot 配了一套**群聊 Harness**，把选中的消息、前后文、群友记忆和可用工具放进同一轮回复里。每次工具返回结果，回复模型都能接着看，决定下一步查什么，或者直接回群。这个循环由 AstrBot 执行，受模型的工具调用能力和 AstrBot 的步数上限约束。
+
+- **翻聊天记录**　可以限定人、日期、关键词，按页往前翻，也能拿一条消息的编号看前后各 20 条。图片可以按画面说明搜，还能查日记和记忆。能查到的范围取决于这个聊天实际留存了什么。
+- **看原图和头像**　画面说明漏了细节，模型可以调出那张原图，放大一角、接着看长图，或看被提到的群友的 QQ 头像。
+- **搜完接着看网页**　搭配 [GPT 联网](https://github.com/happycola233/astrbot_plugin_gpt_web)，泡泡查联动列车时先搜公告，又看了同一篇帖子的前四屏，再读正文。[看那次的工具顺序](https://github.com/happycola233/astrbot_plugin_gpt_web#从搜索结果看到原帖)
+- **画图和改图**　搭配 [聊天生图](https://github.com/happycola233/astrbot_plugin_chat_painter)，可以画新图、按要求改自己发的照片。另行开启头像参考后，还能选取本轮点名的群友头像画合照。[怎么配](#在-qq-里画图和改图)
 
 ## 要装哪些插件
 
@@ -67,7 +110,7 @@
 
 - **发照片改图**　在**同一条 QQ 消息**里 @ 机器人，附上猫的照片，写「把背景换成海边，猫保持原样」。也可以引用自己之前发的照片，前提是原图仍可用。合并转发里的图片可以看，想改时要取出来重发。
 - **选择原图**　用 Images 改图时，打开「支持改图和参考图」，上游需支持 `/images/edits`。读空气只把本轮模型能看到、由请求人自己发的普通照片列为候选。聊天生图按模型选的编号提交原图。
-- **画群友合照**　读空气 **v1.10.0+** 配合 **聊天生图 v0.4.0+**，选 Images 并开启「允许使用 QQ 头像作为参考图」。直接说「画我和 @小雨 的海边合照」，小雨用 QQ 的 @ 选中即可。两人的头像原图会发给图片上游，读空气的「决策」会列出用了谁的头像。仅想让机器人看头像，不需要开启这个选项。
+- **画群友合照**　读空气 **v1.10.0+** 配合 **聊天生图 v0.4.0+**，选 Images 并开启「允许使用 QQ 头像作为参考图」。直接说「画我和 @水水 的合照」，用 QQ 的 @ 选中对方。两人的头像原图会发给图片上游，读空气的「决策」会列出用了谁的头像。仅想让机器人看头像，不需要开启这个选项。
 - **收到成图**　模型看到结果后，读空气把文字和图片合在一条消息里，群里引用你的请求，私聊直接发。在读空气的「决策」查选中了哪条消息，在聊天生图的「任务」查绘图进度。
 
 ## 安装
@@ -169,30 +212,41 @@ Claude 用的这段，已经写了别的内容就合在同一个大括号里（�
 
 判断模型只给一个大意，回复模型看到的比它多，最后说了算。有人叫它的时候，判断这一步直接跳过。
 
-### 回复模型看到的聊天记录
+### 两个人在聊两件事
+
+一边在追问泡泡的爸爸是哪种油做的，另一边一直有人揉它的脸。看到「再揉就剩你一手肥皂水了」之前，群里最新一句其实是「是橄榄油还是菜籽油」。
+
+<p align="center">
+  <a href="docs/screenshots/soap.png">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/happycola233/astrbot_plugin_read_the_room/main/docs/screenshots/soap-strip-dark.png">
+      <img src="docs/screenshots/soap-strip.png" width="780" alt="泡泡解释自己是怎么从肥皂里搓出来的。乙揉了揉泡泡的脸，甲在问是哪种植物油。泡泡先接戳一戳，再答橄榄油，最后解释谁是妈妈。">
+    </picture>
+  </a><br>
+  <sub><a href="docs/screenshots/soap.png">竖版长图</a> · <a href="docs/screenshots/soap-dark.png">深色长图</a></sub>
+</p>
+
+在「决策」里能看到，「肥皂水」接的是乙第一次揉脸。后来又有人揉了两下，泡泡没再接这个梗，转头回甲「橄榄油，我爸还挺贵的」。
+
+<details>
+<summary>看看模型拿到的聊天记录长什么样</summary>
+
+同一段对话里，发言人、引用和戳一戳都跟着消息走。下面只节选几条，编号和时间用演示值。
 
 ```text
-【群聊记录】
-【3月2日 周一】
-#1 12:00 阿柠：周末去湖边那条线吗
-（鹿鸣贴了 /赞）
-#2 12:01 星屿：[表情包：累瘫了，不想动（橘猫趴在地上）]
-#3 12:01 鹿鸣：[图片：天气预报截图，周六晴，12 到 20 度，北风 2 级]
-#4 12:02 云朵(你) 回复阿柠#1：去，几点
-（你当时真的查过，上面的话是照查到的内容说的：搜了「湖边骑行路线」）
-#5 12:03 星屿[已撤回]：我不去了
-#6 12:03 阿柠：@云朵 九点
-
-【群里的人】
-- 阿柠（昵称「青柠」）
-
-现在是 3月2日 周一 12:03。阿柠在找你：
-#6 12:03 阿柠：@云朵 九点
-回他。
+#1 12:00 乙：想对泡泡的身体做坏坏的事
+#2 12:00 乙：[表情包：眯眼看人的黑白猫]
+#3 12:01 甲 回复泡泡(你)「我家是混合双搓生的」：那不是植物才能做到的吗难道说肥皂本来就是植物
+#4 12:01 泡泡(你) 回复乙#1：不许戳，我会破的/爆筋
+#5 12:01 乙：（揉了揉你的脸蛋）
+#6 12:01 泡泡(你)：我爸是植物油做的，四舍五入也算
+#7 12:02 乙：（揉了揉你的脸蛋）
+#8 12:02 甲：是橄榄油还是菜籽油
 ```
 
-- 同一个人从头到尾只用一个名字，改昵称也不受影响。
-- 最近 300 条原样带上，**不压缩、不总结**。超过 300 条或 24 小时的不再带，但都存着，它可以用 `search_chat` 工具按人、按关键词、按日期去翻，比如「昨天下午聊了什么」。
+同一个人从头到尾只用一个称呼。默认带上最近 24 小时内最多 300 条消息，保留原话。更早的事需要时再用 `search_chat` 翻。
+
+</details>
 
 ## 它怎么发消息
 
@@ -201,11 +255,11 @@ Claude 用的这段，已经写了别的内容就合在同一个大括号里（�
 | 模型写 | 发出去 |
 | --- | --- |
 | `笑死/笑哭[分段]你也太离谱了` | 两条消息，第一条带小黄脸，中间像打字一样停一下 |
-| `[#12] 不是绝对` | 引用 #12 那条。一次回几个人时，各自引用各自的 |
-| `[@鹿鸣] 快来看` | @ 他，按名字找，不会 @ 错 |
+| `[#1] 不许戳，我会破的/爆筋` | 引用 #1 那条，句末带上 QQ 小黄脸。一次回几个人时，可以各自引用 |
+| `[@水水] 交出你的歌单，接受审判！` | 按群里的称呼找到对应的 QQ 成员，发出真正的 @ |
 | `[表情包:无语]` | 从[表情包小偷](https://github.com/nagatoquin33/astrbot_plugin_stealer)的收藏里挑一张 |
 | `[贴表情:赞]` | 在对方那条消息下面贴一个，可以只贴不说话 |
-| `[戳一戳:鹿鸣]` | 戳他一下 |
+| `[戳一戳:乙]` | 戳他一下 |
 
 超过 300 字的正文不拆，文章、代码本来就该是一整块。定时任务发的消息也照这样换。
 
@@ -230,14 +284,17 @@ Claude 用的这段，已经写了别的内容就合在同一个大括号里（�
 | 叫了它，但没回成：模型报错、太久没写完，或者正好在重启 | 什么都不发，事后也不补。那条消息下面记一笔「当时卡住了，没回成」，只有它自己看得到，有人问起它就知道。原因写在决策记录里 |
 | 看图的模型出了故障 | 恢复以后自己把漏掉的图补看一遍 |
 | 图片说明写错了 | 它翻过原图发现不对，就顺手改掉；你手动改过的它不动 |
-| 有人说「云朵闭嘴」（前面是机器人的名字） | 安静 10 分钟，照样看消息，说「云朵张嘴」恢复。这两句话可以改 |
+| 有人说「泡泡闭嘴」（前面是机器人的名字） | 安静 10 分钟，照样看消息，说「泡泡张嘴」恢复。这两句话可以改 |
 
 ## 称呼和记忆
 
-群里叫他「阿柠」，他的昵称却是「青柠」。在 **群友** 页，常用称呼、听来的外号和记住的事都放在同一张卡片里。点一条记忆，就能翻到它的出处。想知道那天大家聊过什么，旁边还有群日记。
+群里几个人都发过歌单，想知道「谁偏爱现场版」，去 **群友** 页点开那条记忆，就能翻到原话。想知道「那天大家为什么找水水要歌单」，可以看旁边的群日记。
 
 <p align="center">
-  <img src="docs/screenshots/members.png" width="100%" alt="群友页上的称呼、记忆和群日记，阿柠的卡片里记着他周末常去湖边骑车">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/happycola233/astrbot_plugin_read_the_room/main/docs/screenshots/members-dark.png">
+    <img src="docs/screenshots/members.png" width="100%" alt="群友页里，个人卡片记着乙喜欢收集歌单，右边的群日记记下大家催水水交歌单的经过">
+  </picture>
 </p>
 
 - **称呼**：在「群友」页给每个人设一个称呼，聊天记录、记忆、@ 全都用它。还可以填其他叫法，群里有人用那些叫法时，它知道说的是谁。没设的就用群昵称。称呼要是和昵称一模一样，对方改名时会跟着变，旧名字留作其他叫法。有外号的人最好设一下：外号和谁的昵称像，模型就容易当成谁。
@@ -259,8 +316,8 @@ Claude 用的这段，已经写了别的内容就合在同一个大括号里（�
 | 群里最近怎么样、来个群报 | 总览 |
 | 谁话最多、我排第几 | 发言榜 |
 | 谁和谁玩得最好 | 关系图 |
-| 我和星屿熟不熟 | 两个人的图：谁找谁更多、哪天聊得多、都爱说什么 |
-| 看看我的、看看鹿鸣的 | 个人图 |
+| 我和水水熟不熟 | 两个人的图：谁找谁更多、哪天聊得多、都爱说什么 |
+| 看看我的、看看甲的 | 个人图 |
 | 谁是夜猫子、谁最爱撤回 | 称号，一共 13 种 |
 | 最近都在聊什么 | 热词 |
 | 大家爱用什么表情 | 表情 |
@@ -283,12 +340,22 @@ Claude 用的这段，已经写了别的内容就合在同一个大括号里（�
 
 ## 管理页面
 
-在 AstrBot WebUI 的「插件」页打开「读空气」，从右上角切换要看的群聊或私聊。页面沿用 AstrBot 的配色和明暗主题，不用另外部署管理后台。
+在 [AstrBot](https://github.com/AstrBotDevs/AstrBot) WebUI 的「插件」页打开「读空气」，从右上角切换群聊或私聊。管理页沿用原生的配色、按钮和明暗主题，手机上也能翻消息、查决策。无需另外部署后台。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/happycola233/astrbot_plugin_read_the_room/main/docs/screenshots/overview-dark.png">
+  <img src="docs/screenshots/overview.png" alt="读空气总览，查看近七天的消息走势、发言排行和机器人参与情况" width="100%">
+</picture>
+
+<p align="center"><sub>同一份演示群数据 · <a href="docs/screenshots/overview.png">浅色总览</a> · <a href="docs/screenshots/overview-dark.png">深色总览</a></sub></p>
 
 在 **总览** 往下翻，还能看到谁和谁走得近。带子越宽，两个人互相引用、@、戳和接话就越多。指向一个头像，只看这个人的来往，点一下还能看详情。
 
 <p align="center">
-  <img src="docs/screenshots/relationships.png" width="100%" alt="深色主题下的群友关系图，左侧是互动连线，右侧列出常搭话的群友和互动次数">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/happycola233/astrbot_plugin_read_the_room/main/docs/screenshots/relationships-dark.png">
+    <img src="docs/screenshots/relationships.png" width="100%" alt="群友关系图，左侧是互动连线，右侧列出常搭话的群友和互动次数">
+  </picture>
 </p>
 
 ### 各页能看什么

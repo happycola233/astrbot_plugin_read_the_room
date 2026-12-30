@@ -1021,8 +1021,7 @@ function renderChat(keep = "end") {
   const people = state.people
     .map((person) => `<option value="${esc(person.uid)}" ${person.uid === uid ? "selected" : ""}>${esc(person.name)}（${person.messages}）</option>`)
     .join("");
-  const count = state.chatTotal === null ? "发过的都在这，撤回的也留着。" : `找到 ${state.chatTotal.toLocaleString("zh-CN")} 条。`;
-  const { range } = state;
+  const { range, chatTotal } = state;
   view.innerHTML = `<div class="toolbar filters">
       ${
         range
@@ -1035,6 +1034,7 @@ function renderChat(keep = "end") {
         day ? `<button type="button" class="btn icon subtle small" data-do="clear-day" aria-label="不限日期">${icon("x")}</button>` : ""
       }</span>
       ${segmented("chat-kind", MESSAGE_KINDS, kind)}
+      ${chatTotal === null ? "" : `<span class="fine">找到 ${chatTotal.toLocaleString("zh-CN")} 条</span>`}
     </div>
     <section class="card chat">
       <div class="log" id="log" role="region" aria-label="消息" tabindex="-1"></div>
@@ -1043,8 +1043,7 @@ function renderChat(keep = "end") {
         <button id="to-end" type="button" data-do="to-end" hidden>${icon("down")}有新消息</button>
       </div>
       <div class="doing state" id="doing"></div>
-    </section>
-    <p class="fine under">${count}模型看到的不是图，是图下面那行说明。</p>`;
+    </section>`;
   const log = $("log");
   log.addEventListener("scroll", () => {
     if (log.scrollHeight - log.scrollTop - log.clientHeight < 60) $("to-end").hidden = true;

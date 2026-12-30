@@ -128,11 +128,6 @@
   color: var(--text);
 }
 
-.under {
-  margin-top: -6px;
-  padding-inline: 6px;
-}
-
 .notice li + li {
   margin-top: 2px;
 }
@@ -1454,12 +1449,23 @@ button.pic:hover {
 
 /* ---- chat log ---- */
 
+/* Let the header and filters wrap, then give the log the rest of the frame. */
+.page:has(> #view > .chat) {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  height: 100dvh;
+  padding-bottom: 16px;
+}
+
+#view:has(> .chat) {
+  /* Keep room for a message and the status strip even at high zoom. */
+  grid-template-rows: auto minmax(6rem, 1fr);
+}
+
 .chat {
   position: relative;
   display: grid;
   grid-template-rows: minmax(0, 1fr) auto;
-  height: calc(100dvh - 242px);
-  min-height: 398px;
   overflow: hidden;
 }
 
@@ -2849,6 +2855,32 @@ input[type="range"]::-moz-range-thumb {
 
 /* ---- small screens ---- */
 
+@media (max-height: 480px) {
+  .page:has(> #view > .chat) {
+    padding-block: 8px;
+  }
+
+  .page:has(> #view > .chat) #state span {
+    max-width: 7em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .page:has(> #view > .chat) .tools {
+    flex: 1 1 300px;
+    justify-content: flex-end;
+  }
+
+  .page:has(> #view > .chat) .tabs {
+    margin-block: 0;
+  }
+
+  .filters .search {
+    flex-basis: 160px;
+  }
+}
+
 @media (max-width: 1080px) {
   .bonds,
   .memory {
@@ -2976,10 +3008,6 @@ input[type="range"]::-moz-range-thumb {
   #forget {
     width: 36px;
     padding: 0;
-  }
-
-  .chat {
-    height: calc(100dvh - 330px);
   }
 
   .log,

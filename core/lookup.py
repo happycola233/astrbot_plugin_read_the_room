@@ -8,9 +8,11 @@ and what is remembered about people are searched along.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from datetime import datetime, timedelta
 
 from .context import make_view
+from .models import Message
 from .people import Member, all_names, clean_name, find_members
 from .render import day_key, day_label, local_time, zone
 from .store import Store
@@ -102,6 +104,7 @@ def look_up(
     around: int = 0,
     page: int = 1,
     now: float,
+    on_messages: Callable[[list[Message]], None] | None = None,
 ) -> str:
     """Answer one question about the chat record.
 
@@ -116,6 +119,7 @@ def look_up(
         around: Number of a message to show with its surroundings.
         page: Page number, from 1.
         now: Current time.
+        on_messages: Record the exact rows shown to this turn, if needed.
 
     Returns:
         Log lines, or a sentence saying what went wrong.
@@ -125,6 +129,8 @@ def look_up(
         if message is None:
             return f"没有 #{around} 这条消息。"
         view = make_view(store, chat, bot, store.around(chat, message, AROUND))
+        if on_messages:
+            on_messages(view.messages)
         return view.log.lines(view.messages, view.quoted, limit=LINE_CHARS)
     since = until = 0.0
     if day.strip():
@@ -170,6 +176,8 @@ def look_up(
             return f"没有。这里的记录从{day_label(first)}开始，更早的都没有。"
         return "没有找到。换个说法，或者放宽条件再试。"
     view = make_view(store, chat, bot, messages)
+    if on_messages:
+        on_messages(view.messages)
     pages = -(-total // size)
     head = f"{day_label(since)}一共 {total} 条" if whole_day else f"一共找到 {total} 条"
     if pages > 1:

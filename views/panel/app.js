@@ -792,8 +792,9 @@ function renderDrawer(detail) {
       const seen = art.seen === "native" ? "同一轮生成后作答" : art.seen === "vision" ? "主模型已收到整批成图并作答" : "尚未确认看图";
       const refs = art.parents.length ? " · 参考图 " + art.parents.map(p => typeof p === "number" ? "图 " + p : p).join("、") : "";
       const order = art.order.length ? " · 发送顺序 " + art.order.join(" → ") : "";
+      const previous = art.resume_from ? " · 接着 #" + Number(art.resume_from) + " 画" : "";
       steps.push(stepHtml("image", "画图 · " + esc(art.state), via,
-        `<p>回复 #${Number(art.number)}${esc(refs)} · 收到 ${Number(art.count)} 张 · ${seen}${esc(order)}</p>` +
+        `<p>回复 #${Number(art.number)}${previous}${esc(refs)} · 收到 ${Number(art.count)} 张 · ${seen}${esc(order)}</p>` +
         fold("看图后的回复", art.text) + (art.error ? `<p class="error">${esc(art.error)}</p>` : "")));
     }
     if (lookups?.length) {

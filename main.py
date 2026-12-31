@@ -220,7 +220,7 @@ BUILTIN_ANSWERS = ("handle_empty_mention", "on_message")
     PLUGIN_NAME,
     "happycola233",
     "让机器人像群友一样聊天：看懂上下文和图片，自己判断什么时候开口，记得自己说过什么",
-    "1.10.1",
+    "1.11.0",
 )
 class ReadTheRoom(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -1340,7 +1340,7 @@ class ReadTheRoom(Star):
             limit=settings.photos if self._can_see(run.chat) else 0,
         )
         try:
-            attached = self.paintings.prepare(run, attached)
+            attached = self.paintings.prepare(run, attached, view)
         except Exception as exc:
             run.data["painting_candidates"] = []
             logger.warning(f"[读空气] 本轮不提供绘图工具 {type(exc).__name__}")
@@ -2183,6 +2183,8 @@ class ReadTheRoom(Star):
             did = run.data.get("lookups", []) + tool_notes(run.data.get("calls", []))
             note = note_text([one for one in did if one not in told])
             told += did
+            if denied := run.data.pop("paint_denied", ""):
+                note = f"{note}。{denied}" if note else denied
         message = Message(
             chat=chat,
             uid="",
@@ -2440,6 +2442,8 @@ class ReadTheRoom(Star):
             page(number): 第几页，从 1 开始。
         """
         chat = self._chat_here(event)
+        run = event.get_extra(RUN_KEY)
+        painting = run.data.get("paint_context") if run and run.chat == chat else None
         return look_up(
             self.store,
             chat,
@@ -2450,6 +2454,7 @@ class ReadTheRoom(Star):
             around=int(around or 0),
             page=int(page or 1),
             now=time.time(),
+            on_messages=painting.include if painting else None,
         )
 
     @filter.llm_tool(name=LOOK_TOOL)
@@ -2481,6 +2486,10 @@ class ReadTheRoom(Star):
         else:
             wanted = int(number or 0)
             message = self.store.by_no(chat, wanted)
+            if message and (
+                message.id <= self.start_of(chat) or message.uid in self.settings.ignore
+            ):
+                return "这条消息已清空或不可用。"
             if message is not None and message.id in self.fetching:
                 await asyncio.wait([self.fetching[message.id]], timeout=IMAGE_WAIT)
             answer = await asyncio.to_thread(
@@ -2497,6 +2506,12 @@ class ReadTheRoom(Star):
             return answer.text
         if run is not None:
             run.data.setdefault("seen", []).extend(answer.seen)
+            if (
+                (painting := run.data.get("paint_context"))
+                and answer.seen
+                and (looked_up := self.store.by_no(chat, answer.seen[0].number))
+            ):
+                painting.include([looked_up])
             run.data["calls"][-1]["note"] = looked
         return CallToolResult(
             content=[

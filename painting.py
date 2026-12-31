@@ -13,6 +13,7 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
 
 from .core import portraits
 from .core.models import Attached, Seen
+from .core.paint_context import AUTHOR, GroupContext, pictures, usable
 from .core.people import clean_name
 from .core.pictures import image_key
 from .core.reply import QUOTE_PATTERN, SPLIT, take_apart, with_pictures
@@ -26,8 +27,10 @@ class Paintings:
         self.room = room
         self.current = current_run
 
-    def prepare(self, run, attached):
-        """Offer selected messages, never the ambient pictures from another user."""
+    def prepare(self, run, attached, view=None):
+        """Only current targets can pay. Historical rows may supply material."""
+        run.data.pop("paint_context", None)
+        run.data.pop("painting_candidates", None)
         studio = self.room._star(PLUGIN)
         if not studio or not hasattr(studio, "related") or run.woken:
             return attached
@@ -37,11 +40,54 @@ class Paintings:
             for t in run.targets
             if not t.recalled and t.mid and not t.hidden and not t.is_self
         ]
+        context = None
+        if view and getattr(studio, "group_enabled", lambda chat: False)(run.chat):
+            context = GroupContext(
+                self.room.store,
+                run.chat,
+                self.room.start_of(run.chat),
+                self.room.settings.ignore,
+            )
+            context.include(view.messages)
+            run.data["paint_context"] = context
         for t in targets:
             if not studio.permitted(run.chat, t.uid):
                 continue
             row = self.room.store.by_no(run.chat, t.no)
-            if not row or row.recalled:
+            if (
+                not usable(
+                    row,
+                    run.chat,
+                    self.room.start_of(run.chat),
+                    self.room.settings.ignore,
+                )
+                or row.mid != t.mid
+                or row.uid != t.uid
+                or row.is_self
+            ):
+                continue
+            target = {
+                "chat": run.chat,
+                "uid": row.uid,
+                "mid": row.mid,
+                "number": row.no,
+                "request": row.text(),
+                "decision": run.decision.log,
+                "linked": True,
+                "refs": [],
+                "warning": "",
+            }
+            if context:
+                target.update(context.describe(row, view.log))
+                if (
+                    not target["warning"]
+                    and len(targets) == 1
+                    and not row.images()
+                    and self.room.settings.photos
+                    and self.room._can_see(run.chat)
+                ):
+                    attached = self.group_preview(studio, row, target, attached)
+                candidates.append(target)
                 continue
             refs, warning = [], ""
             quoted = (
@@ -162,22 +208,84 @@ class Paintings:
                         ]
             if warning and len(targets) == 1:
                 attached = [one for one in attached if not one.aside]
-            candidates.append(
-                {
-                    "chat": run.chat,
-                    "uid": row.uid,
-                    "mid": row.mid,
-                    "number": row.no,
-                    "request": row.text(),
-                    "decision": run.decision.log,
-                    "linked": True,
-                    "refs": refs,
-                    "warning": warning,
-                }
-            )
+            candidates.append(dict(target, refs=refs, warning=warning))
         if candidates:
             run.data["painting_candidates"] = candidates
         return attached
+
+    def group_preview(self, studio, row, target, attached):
+        """Preserve visual comparisons. The model still selects edit originals separately."""
+        refs, _ = studio.related(
+            row.chat, row.uid, row.text(), row.reply_to, group=True
+        )
+        if not refs or len(refs) > self.room.settings.photos:
+            return attached
+        context = target["_context"]
+        message = self.room.store.by_mid(row.chat, refs[0]["mid"])
+        if (
+            not message
+            or not message.is_self
+            or context.visible.get(message.no) != message.mid
+            or not self.valid(dict(target, guards=refs[0]["guards"]))
+        ):
+            return attached
+        result = []
+        for ref in refs:
+            place = ref["slot"]
+            if place not in pictures(message, self.room.store):
+                return attached
+            key = message.images()[place - 1].get("key", "")
+            result.append(
+                Attached(Seen(message.no, place, key), files=[str(ref["visual"])])
+            )
+        if not row.reply_to:
+            target["_aliases"] = {
+                str(r["slot"]): f"#{message.no}:{r['slot']}" for r in refs
+            }
+            target["_hint"] = "近期作品 " + "、".join(target["_aliases"].values())
+        return result
+
+    def group_reference(self, target, selector, work):
+        """Resolve an explicitly selected local picture, never a model-supplied path."""
+        context = target["_context"]
+        if context.chat != target["chat"] or not self.valid(target):
+            raise ValueError("本轮绘图上下文已失效。")
+        row, place = context.picture(target["_aliases"].get(selector, selector))
+        ref = work(row.mid, place) if row.is_self else None
+        if ref is None:
+            key = row.images()[place - 1].get("key")
+            path = self.room.captioner.files.original(key) if key else None
+            if not path:
+                raise ValueError("这张图的原件已过期，请让对方重新发图。")
+            ref = {"source": "qq-" + key, "original": path}
+        return dict(
+            ref,
+            mid=row.mid,
+            number=row.no,
+            place=place,
+            label=f"#{row.no} 第{place}张",
+        )
+
+    def previous_request(self, target, number, has_references):
+        """Only use an earlier request as context, even if it never became a job."""
+        context = target["_context"]
+        if context.chat != target["chat"]:
+            raise ValueError("只能接着本群的要求画图。")
+        old = context.request(number, target["number"])
+        chain = context.thread(old)
+        if old.reply_to and len(chain) == 1:
+            raise ValueError("旧需求引用的消息已不可用，请先核对。")
+        if not has_references:
+            choices = "、".join(
+                f"#{row.no}:{i}"
+                for row in chain
+                for i in pictures(row, self.room.store)
+            )
+            if choices:
+                raise ValueError(
+                    f"旧需求涉及图片 {choices}，请在 references 明确选中原图，不能只按文字画。"
+                )
+        return [m.mid for m in chain]
 
     def avatar_hint(self, target):
         row = self.room.store.by_mid(target["chat"], target["mid"])
@@ -196,7 +304,7 @@ class Paintings:
         return not self.room.closing and uid not in self.room.settings.ignore
 
     async def avatar_references(self, target, people):
-        """Resolve only one selected request. No look tool, history dump or arbitrary URL."""
+        """Resolve just the people chosen for this request. Verify them with QQ."""
         if not self.valid(target) or not 1 <= len(people) <= 3:
             raise ValueError("原消息或头像选择已失效。")
         chat = target["chat"]
@@ -208,9 +316,10 @@ class Paintings:
             people,
             self.room.settings_of(chat).bot,
             self.room.settings.ignore,
+            context=target.get("_context"),
         )
 
-        async def fetch(uid, name):
+        async def fetch(uid, name, token):
             if uid not in (row.uid, me):
                 platform, kind, group = chat.split(":", 2)
                 if kind != "GroupMessage":
@@ -221,24 +330,35 @@ class Paintings:
                         "get_group_member_info",
                         group_id=int(group),
                         user_id=int(uid),
+                        no_cache=True,
                     ),
                     5,
                 )
                 if (
                     not info
                     or str(info.get("user_id", "")) != uid
-                    or str(info.get("group_id", group)) != group
+                    or str(info.get("group_id", "")) != group
+                    or not (
+                        info.get("card")
+                        or info.get("nickname")
+                        or info.get("join_time")
+                    )
                 ):
                     raise ValueError("无法确认群成员。")
                 name = (
                     clean_name(str(info.get("card") or info.get("nickname") or ""))
                     or name
                 )
+            mid = row.mid
+            if anchor := AUTHOR.fullmatch(token):
+                mid = target["_context"].message(int(anchor[1])).mid
             data = await self.room.qq_pictures.portrait(uid)
-            return {"avatar": name[:60], "avatar_uid": uid, "data": data}
+            return {"avatar": name[:60], "avatar_uid": uid, "mid": mid, "data": data}
 
         try:
-            return await asyncio.gather(*(fetch(uid, name) for uid, name in chosen))
+            return await asyncio.gather(
+                *(fetch(uid, name, token) for (uid, name), token in zip(chosen, people))
+            )
         except Exception as exc:
             raise ValueError(
                 "没能确认群成员或取到全部头像，请让对方直接发图。"
@@ -250,28 +370,40 @@ class Paintings:
             self.room.closing
             or not self.room.in_scope(chat)
             or self.room.muted_until(chat) > time.time()
+            or (job.get("group_context") and ":GroupMessage:" not in chat)
         ):
             return False
         row = self.room.store.by_mid(chat, job["mid"])
+        start = self.room.start_of(chat)
         if (
-            not row
-            or row.recalled
-            or row.hidden
+            not usable(row, chat, start, self.room.settings.ignore)
+            or row.is_self
             or row.uid != job["uid"]
             or row.no != job["number"]
-            or row.uid in self.room.settings.ignore
-            or row.id <= self.room.start_of(chat)
         ):
             return False
-        for parent in job.get("parents", []):
-            row = self.room.store.by_mid(chat, parent["mid"])
-            if (
-                not row
-                or row.recalled
-                or row.hidden
-                or row.id <= self.room.start_of(chat)
+        for mid in job.get("guards", []):
+            if not usable(
+                self.room.store.by_mid(chat, mid),
+                chat,
+                start,
+                self.room.settings.ignore,
             ):
                 return False
+        for parent in job.get("parents", []):
+            source = self.room.store.by_mid(chat, parent["mid"])
+            if not usable(source, chat, start, self.room.settings.ignore):
+                return False
+            if parent.get("place"):
+                i = parent["place"]
+                if parent["number"] != source.no or i not in pictures(
+                    source, self.room.store
+                ):
+                    return False
+                if parent["source"].startswith("qq-") and (
+                    "qq-" + source.images()[i - 1].get("key", "") != parent["source"]
+                ):
+                    return False
         return True
 
     def progress(self, job, label):
@@ -280,6 +412,7 @@ class Paintings:
         info = {
             "id": job["id"],
             "number": job["number"],
+            "resume_from": job.get("resume_from", 0),
             "mode": job["mode"],
             "state": label,
             "count": len(job["files"]),
